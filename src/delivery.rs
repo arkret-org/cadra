@@ -25,6 +25,7 @@ pub struct SignedUpload<'a> {
 }
 
 mod ready;
+pub mod worker;
 pub use ready::UploadedCapture;
 
 impl CaptureDelivery<'_> {
