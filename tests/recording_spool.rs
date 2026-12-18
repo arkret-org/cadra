@@ -175,3 +175,73 @@ fn service_signature_covers_the_complete_multipart_and_retry_key() {
     body[attempt.body.parts()[0].len()] ^= 1;
     assert!(verify(req.headers, &body).is_err());
 }
+
+#[test]
+fn writer_stops_on_revocation_rotation_expiry_or_wrong_track() {
+    use arkret_models_collaboration::events_payloads::call::RecordingStartMetadata;
+    use cadra::track::{TrackLease, TrackWriter};
+    use chrono::{Duration, Utc};
+
+    let (_, artifact) = spool(1100);
+    let metadata = RecordingStartMetadata {
+        key_ref: Some(artifact.encryption.key_ref.clone()),
+        retention: artifact.retention.clone(),
+    };
+    let lease = TrackLease {
+        context: &artifact.encryption.context,
+        metadata: &metadata,
+        grant: artifact
+            .recording_initiator_capability_ref
+            .as_ref()
+            .unwrap(),
+        track: "room/alice/one",
+        deadline: Utc::now() + Duration::seconds(30),
+    };
+    let writer = || {
+        let encoder = RecordingStreamEncoder::fresh(
+            KEY,
+            lease.context.clone(),
+            artifact.encryption.key_ref.clone(),
+            1024,
+            artifact.media_type.clone(),
+            DigestSuite::Sha256,
+        )
+        .unwrap();
+        TrackWriter::new(encoder, NonZeroUsize::new(1100).unwrap(), lease)
+            .unwrap()
+            .push(Some(lease), lease.track, &[1; 1025])
+            .unwrap()
+    };
+    assert!(writer().push(None, lease.track, &[2]).is_err());
+    assert!(writer().finish(None).is_err());
+    assert!(writer().push(Some(lease), "room/bob/one", &[2]).is_err());
+    let expired = TrackLease {
+        deadline: Utc::now(),
+        ..lease
+    };
+    assert!(writer().finish(Some(expired)).is_err());
+    let mut rotated = metadata.clone();
+    let mut value = serde_json::to_value(&metadata.key_ref).unwrap();
+    value["group_state_ref"] = serde_json::json!(artifact.recording_start_event_id);
+    rotated.key_ref = serde_json::from_value(value).unwrap();
+    let next = TrackLease {
+        metadata: &rotated,
+        ..lease
+    };
+    assert!(writer().push(Some(next), lease.track, &[2]).is_err());
+    assert!(writer().finish(Some(next)).is_err());
+    let frozen = writer().finish(Some(lease)).unwrap();
+    let stop = arkret_wire::StreamCommitId::new(
+        "ak:stream_commit:AYsM5LR_x_KJQd23F28YjZzrYXonwnS9HlD0_IU-pxcA",
+    )
+    .unwrap();
+    let service = arkret_wire::DidCoreId::new("ak:did_core:web:media.example").unwrap();
+    assert!(
+        frozen
+            .prepare_upload(artifact.clone(), stop.clone(), &service)
+            .is_ok()
+    );
+    let mut changed = artifact;
+    changed.recording_initiator_capability_ref = None;
+    assert!(frozen.prepare_upload(changed, stop, &service).is_err());
+}

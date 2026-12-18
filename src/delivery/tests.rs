@@ -327,18 +327,26 @@ async fn segment_peer(
     assert!(audio.starts_with(b"OggS") && chrono::Utc::now() < deadline);
     let encoder = RecordingStreamEncoder::fresh(
         *segment,
-        context,
-        opening.capture_metadata.key_ref.unwrap(),
+        context.clone(),
+        opening.capture_metadata.key_ref.clone().unwrap(),
         1024,
         "audio/ogg".into(),
         arkret_canonical::canonical::DigestSuite::Sha256,
     )
     .unwrap();
     drop(segment);
-    let mut spool = crate::RecordingSpool::new(encoder, 131072.try_into().unwrap());
-    spool.push(&audio).unwrap();
+    let lease = crate::track::TrackLease {
+        context: &context,
+        metadata: &opening.capture_metadata,
+        grant: &grant,
+        track: "supervised-pipe",
+        deadline,
+    };
+    let writer =
+        crate::track::TrackWriter::new(encoder, 131072.try_into().unwrap(), lease).unwrap();
+    let writer = writer.push(Some(lease), "supervised-pipe", &audio).unwrap();
     drop(audio);
-    let frozen = spool.finish().unwrap();
+    let frozen = writer.finish(Some(lease)).unwrap();
     assert!(chrono::Utc::now() < deadline);
     println!("CADRA_SEALED");
     std::io::stdout().flush().unwrap();

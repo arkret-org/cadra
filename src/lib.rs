@@ -2,6 +2,7 @@
 //! Media ingress and capture authorization remain the caller’s responsibility.
 
 pub mod delivery;
+pub mod track;
 
 use std::num::NonZeroUsize;
 
@@ -30,6 +31,7 @@ pub struct RecordingSpool {
 pub struct FrozenRecording {
     ciphertext: Vec<u8>,
     descriptor: RecordingStreamOutput,
+    writer_grant: Option<arkret_wire::GrantId>,
 }
 
 impl RecordingSpool {
@@ -66,6 +68,7 @@ impl RecordingSpool {
         Ok(FrozenRecording {
             ciphertext,
             descriptor,
+            writer_grant: None,
         })
     }
 }
@@ -80,7 +83,9 @@ impl FrozenRecording {
         source: &DidCoreId,
     ) -> arkret_wire::Result<CaptureBlobUpload<'_>> {
         let encryption = self.descriptor.encryption();
-        if artifact.encryption.context != encryption.context
+        if self.writer_grant.as_ref().is_some_and(|grant| {
+            artifact.recording_initiator_capability_ref.as_ref() != Some(grant)
+        }) || artifact.encryption.context != encryption.context
             || artifact.encryption.key_ref != encryption.key_ref
             || artifact.media_type != self.descriptor.media_type()
         {

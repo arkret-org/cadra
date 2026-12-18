@@ -166,17 +166,29 @@ pub async fn run() -> WorkerResult<()> {
     }
     let encoder = RecordingStreamEncoder::fresh(
         *segment,
-        context,
-        opening.capture_metadata.key_ref.ok_or("no MLS reference")?,
+        context.clone(),
+        opening
+            .capture_metadata
+            .key_ref
+            .clone()
+            .ok_or("no MLS reference")?,
         1024,
         "audio/ogg".into(),
         arkret_canonical::canonical::DigestSuite::Sha256,
     )?;
     drop(segment);
-    let mut spool = crate::RecordingSpool::new(encoder, 2097152.try_into()?);
-    spool.push(&audio)?;
+    // The supervisor binds the single inherited pipe to the selected RTC track.
+    let lease = crate::track::TrackLease {
+        context: &context,
+        metadata: &opening.capture_metadata,
+        grant: &grant,
+        track: "supervised-pipe",
+        deadline,
+    };
+    let writer = crate::track::TrackWriter::new(encoder, 2097152.try_into()?, lease)?;
+    let writer = writer.push(Some(lease), "supervised-pipe", &audio)?;
     drop(audio);
-    let frozen = spool.finish()?;
+    let frozen = writer.finish(Some(lease))?;
     if Utc::now() >= deadline {
         return Err("capture expired".into());
     }
