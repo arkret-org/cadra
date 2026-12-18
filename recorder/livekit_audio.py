@@ -115,7 +115,7 @@ async def record(lease, reader):
             await check(lease["samples"])
             result = base64.urlsafe_b64encode(audio).rstrip(b"=").decode()
             require(not invalid and time.monotonic() < end and time.time() < lease["until"])
-            print("PCM=" + result, flush=True)
+            return result, end
     finally:
         audio[:] = bytes(len(audio))
         await asyncio.wait_for(room.disconnect(), 3)
@@ -126,7 +126,17 @@ async def main():
     reader = asyncio.StreamReader(limit=16384)
     await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
     print("ARMED", flush=True)
-    await record(json.loads(await reader.readline()), reader)
+    lease = json.loads(await reader.readline())
+    try:
+        result, end = await record(lease, reader)
+    finally:
+        # One dedicated RTC process per recording. Finish native callbacks
+        # while Python and the event loop can still service foreign threads.
+        # The pinned SDK otherwise runs this idempotent hook during atexit.
+        from livekit.rtc._ffi_client import FfiClient
+        await asyncio.wait_for(asyncio.to_thread(FfiClient.instance._dispose), 3)
+    require(time.monotonic() < end and time.time() < lease["until"])
+    print("PCM=" + result, flush=True)
 
 
 if __name__ == "__main__":
@@ -136,5 +146,7 @@ if __name__ == "__main__":
         os.dup2(sink.fileno(), 1)
     try:
         asyncio.run(main())
-    except Exception:
+    except Exception as error:
+        # Never emit the lease, token, endpoint or untrusted server detail.
+        print("RTC_RECORDER_FAILURE", type(error).__name__, file=sys.stderr, flush=True)
         sys.exit(1)

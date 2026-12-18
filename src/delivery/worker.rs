@@ -246,6 +246,16 @@ pub async fn run() -> WorkerResult<()> {
         println!("CADRA_SEALED");
         std::io::stdout().flush()?;
         let stop: CommittedEventFullView = serde_json::from_str(&read_control(&mut input)?)?;
+        // Never stamp the artifact before the Station's Stop. Wait out a small
+        // clock difference, keeping the original cut and both deadlines intact.
+        let now = arkret_canonical::Timestamp::now();
+        if stop.commit.committed_at > now {
+            let delay = std::time::Duration::try_from(stop.commit.committed_at - now)?;
+            if delay > std::time::Duration::from_secs(3) {
+                return Err("station clock too far ahead".into());
+            }
+            tokio::time::sleep(delay).await;
+        }
         let output = frozen.descriptor();
         let artifact = CallRecordingArtifact {
             schema: CallRecordingArtifact::SCHEMA.into(),
@@ -327,6 +337,21 @@ pub async fn run() -> WorkerResult<()> {
     } else {
         None
     };
+    // The Station rejects future artifacts. Its clock was at least at Stop
+    // when we received that commit. Wait on monotonic time after freezing,
+    // including on a restart. Never rewrite an immutable retry timestamp.
+    let gap = artifact.created_at - stop.commit.committed_at;
+    if gap > jiff::SignedDuration::ZERO {
+        let delay = std::time::Duration::try_from(gap)?;
+        if delay > std::time::Duration::from_secs(3) {
+            return Err("artifact requires clock review".into());
+        }
+        eprintln!("Cadra frozen artifact ahead of Stop by {} ms", delay.as_millis());
+        tokio::time::sleep(delay).await;
+    }
+    if arkret_canonical::Timestamp::now() >= stop.commit.committed_at + jiff::SignedDuration::from_secs(120) {
+        return Err("capture deadline elapsed".into());
+    }
     let delivery = CaptureDelivery {
         source: &source,
         destination: &destination,
