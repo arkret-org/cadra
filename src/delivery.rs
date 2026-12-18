@@ -181,7 +181,7 @@ impl CaptureDelivery<'_> {
         upload: &CaptureBlobUpload<'_>,
         route: &arkret_models_identity::ServiceResolutionProjection,
         description: &arkret_models_discovery::ServiceDescribe,
-        stopped_at: chrono::DateTime<chrono::Utc>,
+        stopped_at: arkret_canonical::Timestamp,
         key_id: &DidUrl,
         key: &SigningKey,
     ) -> std::result::Result<UploadedCapture, UploadError> {
@@ -203,13 +203,15 @@ impl CaptureDelivery<'_> {
         {
             return Err(WireError::Protocol("unavailable capture upload route".into()).into());
         }
-        let remaining = chrono::Duration::seconds(120) - (chrono::Utc::now() - stopped_at);
-        if remaining <= chrono::Duration::zero() || remaining > chrono::Duration::seconds(120) {
+        let remaining = jiff::SignedDuration::from_secs(120)
+            - (arkret_canonical::Timestamp::now() - stopped_at);
+        if remaining <= jiff::SignedDuration::ZERO
+            || remaining > jiff::SignedDuration::from_secs(120)
+        {
             return Err(WireError::Protocol("capture outside finalization window".into()).into());
         }
         tokio::time::timeout(
-            remaining
-                .to_std()
+            std::time::Duration::try_from(remaining)
                 .map_err(|_| WireError::Protocol("capture time".into()))?,
             async {
                 let guard = arkret_egress_reqwest::EgressGuard::public_https();
@@ -250,7 +252,12 @@ impl CaptureDelivery<'_> {
         arkret_models_collaboration::objects::blob::BlobUploadResponseBody,
         UploadError,
     > {
-        let signed = self.sign(upload, key_id, key, chrono::Utc::now().timestamp())?;
+        let signed = self.sign(
+            upload,
+            key_id,
+            key,
+            arkret_canonical::Timestamp::now().as_second(),
+        )?;
         let mut post = client.post(self.endpoint.clone());
         for (name, value) in signed.request.headers {
             post = post.header(name, value);

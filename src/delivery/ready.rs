@@ -1,6 +1,7 @@
 //! Only the verified upload path can construct this local continuation.
 //! It confers no read rights and does not represent Station acceptance of Ready.
 use super::*;
+use arkret_canonical::Timestamp;
 use arkret_models_collaboration::{
     events_payloads::call::{
         CallRecordingArtifact, CallRecordingMetadata, CallRecordingState, CallRecordingTransition,
@@ -11,13 +12,12 @@ use arkret_models_collaboration::{
 use arkret_wire::{
     ActorId, AuthoredEvent, Event, EventId, EventKind, StreamCommit, StreamCommitId,
 };
-use chrono::{DateTime, Utc};
 
 pub struct UploadedCapture {
     response: BlobUploadResponseBody,
     artifact: CaptureBlobArtifact,
     stop: StreamCommitId,
-    stopped_at: DateTime<Utc>,
+    stopped_at: Timestamp,
     source: DidCoreId,
     method: DidUrl,
     public: ed25519_dalek::VerifyingKey,
@@ -30,7 +30,7 @@ impl UploadedCapture {
         source: &DidCoreId,
         method: &DidUrl,
         key: &SigningKey,
-        stopped_at: DateTime<Utc>,
+        stopped_at: Timestamp,
     ) -> Self {
         Self {
             response,
@@ -83,7 +83,7 @@ impl UploadedCapture {
             self.source,
             &self.method,
             key,
-            Utc::now(),
+            arkret_canonical::Timestamp::now(),
         )
     }
 }
@@ -91,14 +91,14 @@ impl UploadedCapture {
 fn sign(
     a: CallRecordingArtifact,
     pending: StreamCommitId,
-    stopped_at: DateTime<Utc>,
+    stopped_at: Timestamp,
     source: DidCoreId,
     method: &DidUrl,
     key: &SigningKey,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<AuthoredEvent> {
     let now = arkret_canonical::normalize_timestamp_canonical(now);
-    if !(stopped_at..stopped_at + chrono::Duration::seconds(120)).contains(&now)
+    if !(stopped_at..stopped_at + jiff::SignedDuration::from_secs(120)).contains(&now)
         || a.created_at > now
         || a.retention
             .retention_expires_at
@@ -181,7 +181,7 @@ fn original_recording_proof_binds_pending_revision_and_closes_at_deadline() {
             source.clone(),
             &method,
             &key,
-            at + chrono::Duration::milliseconds(ms),
+            at + jiff::SignedDuration::from_millis(ms),
         )
     };
     assert!(attempt(120000).is_err());

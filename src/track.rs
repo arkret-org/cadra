@@ -1,11 +1,11 @@
 //! Writer for one authorized track. The supervisor must supply current facts
 //! under its authorization and MLS installation lock through each operation.
 use super::*;
+use arkret_canonical::Timestamp;
 use arkret_models_collaboration::events_payloads::call::{
     CallRecordingEncryptionContext, RecordingStartMetadata,
 };
 use arkret_wire::GrantId;
-use chrono::{DateTime, Utc};
 
 /// A borrowed view of the live grant. Pass None on denial or lookup failure.
 /// The track identifier must be scoped by room and publisher by the supervisor.
@@ -15,7 +15,7 @@ pub struct TrackLease<'a> {
     pub metadata: &'a RecordingStartMetadata,
     pub grant: &'a GrantId,
     pub track: &'a str,
-    pub deadline: DateTime<Utc>,
+    pub deadline: Timestamp,
 }
 
 /// Consuming operations drop all pending bytes on denial. A later renewal
@@ -24,7 +24,7 @@ pub struct TrackWriter {
     spool: RecordingSpool,
     grant: GrantId,
     track: String,
-    deadline: DateTime<Utc>,
+    deadline: Timestamp,
 }
 
 impl TrackWriter {
@@ -43,7 +43,7 @@ impl TrackWriter {
         Ok(writer)
     }
 
-    fn check(&self, current: Option<TrackLease<'_>>) -> Result<DateTime<Utc>> {
+    fn check(&self, current: Option<TrackLease<'_>>) -> Result<Timestamp> {
         let encryption = self.spool.encoder.encryption();
         if let Some(lease) = current.filter(|lease| {
             lease.context == &encryption.context
@@ -51,7 +51,7 @@ impl TrackWriter {
                 && lease.grant == &self.grant
                 && !self.track.trim().is_empty()
                 && lease.track == self.track
-                && Utc::now() < self.deadline.min(lease.deadline)
+                && arkret_canonical::Timestamp::now() < self.deadline.min(lease.deadline)
         }) {
             Ok(self.deadline.min(lease.deadline))
         } else {
@@ -78,7 +78,7 @@ impl TrackWriter {
         let deadline = self.check(current)?;
         let mut frozen = self.spool.finish()?;
         frozen.writer_grant = Some(self.grant);
-        if Utc::now() >= deadline {
+        if arkret_canonical::Timestamp::now() >= deadline {
             return Err(Error::Protocol(
                 "recording lease expired during seal".into(),
             ));

@@ -180,7 +180,7 @@ fn service_signature_covers_the_complete_multipart_and_retry_key() {
 fn writer_stops_on_revocation_rotation_expiry_or_wrong_track() {
     use arkret_models_collaboration::events_payloads::call::RecordingStartMetadata;
     use cadra::track::{TrackLease, TrackWriter};
-    use chrono::{Duration, Utc};
+    use jiff::SignedDuration;
 
     let (_, artifact) = spool(1100);
     let metadata = RecordingStartMetadata {
@@ -195,7 +195,7 @@ fn writer_stops_on_revocation_rotation_expiry_or_wrong_track() {
             .as_ref()
             .unwrap(),
         track: "room/alice/one",
-        deadline: Utc::now() + Duration::seconds(30),
+        deadline: arkret_canonical::Timestamp::now() + SignedDuration::from_secs(30),
     };
     let writer = || {
         let encoder = RecordingStreamEncoder::fresh(
@@ -216,7 +216,7 @@ fn writer_stops_on_revocation_rotation_expiry_or_wrong_track() {
     assert!(writer().finish(None).is_err());
     assert!(writer().push(Some(lease), "room/bob/one", &[2]).is_err());
     let expired = TrackLease {
-        deadline: Utc::now(),
+        deadline: arkret_canonical::Timestamp::now(),
         ..lease
     };
     assert!(writer().finish(Some(expired)).is_err());

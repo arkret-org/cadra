@@ -7,7 +7,8 @@ use arkret_crypto::call_recording::RecordingStreamEncoder;
 use arkret_models_collaboration::events_payloads::call::*;
 use arkret_signatures::http_signature::signing_key_from_seed;
 use arkret_wire::{CommittedEventFullView, EventKind, GrantId, StreamCommitId};
-use chrono::{DateTime, Utc};
+use arkret_canonical::Timestamp;
+
 use std::io::{BufRead, Read, Write};
 use zeroize::Zeroizing;
 
@@ -171,7 +172,7 @@ pub async fn run() -> WorkerResult<()> {
         let (start, context, deadline, length, duration_ms): (
             CommittedEventFullView,
             CallRecordingEncryptionContext,
-            DateTime<Utc>,
+            Timestamp,
             usize,
             u64,
         ) = serde_json::from_str(&line)?;
@@ -192,9 +193,9 @@ pub async fn run() -> WorkerResult<()> {
             if media_service_id==&source && focus_id==&env("CADRA_FOCUS")?)
             || !(1..=1048576).contains(&length)
             || !(1..=30000).contains(&duration_ms)
-            || deadline > start.commit.committed_at + chrono::Duration::seconds(30)
-            || Utc::now() < start.commit.committed_at
-            || Utc::now() >= deadline
+            || deadline > start.commit.committed_at + jiff::SignedDuration::from_secs(30)
+            || arkret_canonical::Timestamp::now() < start.commit.committed_at
+            || arkret_canonical::Timestamp::now() >= deadline
         {
             return Err("capture fence refused".into());
         }
@@ -211,7 +212,7 @@ pub async fn run() -> WorkerResult<()> {
         input.read_exact(&mut *segment)?;
         let mut audio = Zeroizing::new(vec![0u8; length]);
         input.read_exact(&mut audio)?;
-        if !audio.starts_with(b"OggS") || Utc::now() >= deadline {
+        if !audio.starts_with(b"OggS") || arkret_canonical::Timestamp::now() >= deadline {
             return Err("input refused".into());
         }
         let encoder = RecordingStreamEncoder::fresh(
@@ -239,7 +240,7 @@ pub async fn run() -> WorkerResult<()> {
         let writer = writer.push(Some(lease), "supervised-pipe", &audio)?;
         drop(audio);
         let frozen = writer.finish(Some(lease))?;
-        if Utc::now() >= deadline {
+        if arkret_canonical::Timestamp::now() >= deadline {
             return Err("capture expired".into());
         }
         println!("CADRA_SEALED");
@@ -261,7 +262,7 @@ pub async fn run() -> WorkerResult<()> {
             retention: opening.capture_metadata.retention,
             produced_by: opening.capture_producer,
             recording_initiator_capability_ref: Some(grant),
-            created_at: arkret_canonical::normalize_timestamp_canonical(Utc::now()),
+            created_at: arkret_canonical::normalize_timestamp_canonical(arkret_canonical::Timestamp::now()),
             deletion_audit: None,
         };
 
@@ -272,11 +273,11 @@ pub async fn run() -> WorkerResult<()> {
         serde_json::from_value(serde_json::json!(start.event.payload))?;
 
     original(&stop, EventKind::CallState)?;
-    let now = Utc::now();
+    let now = arkret_canonical::Timestamp::now();
     if stop.commit.stream_ref != start.commit.stream_ref
         || stop.commit.previous_commit_ref.as_ref() != Some(&start.commit.commit_id)
         || stop.commit.committed_at < start.commit.committed_at
-        || !(stop.commit.committed_at..stop.commit.committed_at + chrono::Duration::seconds(120))
+        || !(stop.commit.committed_at..stop.commit.committed_at + jiff::SignedDuration::from_secs(120))
             .contains(&now)
         || serde_json::json!(stop.event.payload)
             != serde_json::json!({"call_id":opening.call_id,"recording_transition":{"recording_id":opening.recording_id,"from":"recording","to":"stopped"}})
@@ -336,7 +337,7 @@ pub async fn run() -> WorkerResult<()> {
         let (head, retry): (StreamCommitId, bool) =
             serde_json::from_str(&read_control(&mut input)?)?;
         if head != stop.commit.commit_id
-            || Utc::now() >= stop.commit.committed_at + chrono::Duration::seconds(120)
+            || arkret_canonical::Timestamp::now() >= stop.commit.committed_at + jiff::SignedDuration::from_secs(120)
         {
             return Err("authorization changed".into());
         }

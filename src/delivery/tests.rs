@@ -87,7 +87,7 @@ async fn signed_ciphertext_reaches_tls_peer_and_rejection_stays_a_failure() {
             body,
             &public,
             &policy,
-            chrono::Utc::now().timestamp(),
+            arkret_canonical::Timestamp::now().as_second(),
         )
         .unwrap();
         let problem = serde_json::to_string(&arkret_wire::Problem::new(
@@ -229,7 +229,12 @@ async fn independent_coland_peer() {
         .build()
         .unwrap();
     let signed = delivery
-        .sign(&upload, &method, &key, chrono::Utc::now().timestamp())
+        .sign(
+            &upload,
+            &method,
+            &key,
+            arkret_canonical::Timestamp::now().as_second(),
+        )
         .unwrap();
     for expected in [403, 401] {
         let mut post = client.post(endpoint.clone());
@@ -286,7 +291,7 @@ async fn segment_peer(
     let (start, context, deadline, length): (
         CommittedEventFullView,
         CallRecordingEncryptionContext,
-        chrono::DateTime<chrono::Utc>,
+        arkret_canonical::Timestamp,
         usize,
     ) = serde_json::from_str(&line).unwrap();
     assert_eq!(start.commit.event_ref, start.event.event_id);
@@ -327,14 +332,14 @@ async fn segment_peer(
     assert!(
         length > 0
             && length <= 65536
-            && chrono::Utc::now() < deadline
-            && deadline <= start.commit.committed_at + chrono::Duration::seconds(30)
+            && arkret_canonical::Timestamp::now() < deadline
+            && deadline <= start.commit.committed_at + jiff::SignedDuration::from_secs(30)
     );
     let mut segment = zeroize::Zeroizing::new([0u8; 32]);
     input.read_exact(&mut *segment).unwrap();
     let mut audio = zeroize::Zeroizing::new(vec![0; length]);
     input.read_exact(&mut audio).unwrap();
-    assert!(audio.starts_with(b"OggS") && chrono::Utc::now() < deadline);
+    assert!(audio.starts_with(b"OggS") && arkret_canonical::Timestamp::now() < deadline);
     let encoder = RecordingStreamEncoder::fresh(
         *segment,
         context.clone(),
@@ -357,7 +362,7 @@ async fn segment_peer(
     let writer = writer.push(Some(lease), "supervised-pipe", &audio).unwrap();
     drop(audio);
     let frozen = writer.finish(Some(lease)).unwrap();
-    assert!(chrono::Utc::now() < deadline);
+    assert!(arkret_canonical::Timestamp::now() < deadline);
     println!("CADRA_SEALED");
     std::io::stdout().flush().unwrap();
     line.clear();
@@ -387,7 +392,9 @@ async fn segment_peer(
         retention: opening.capture_metadata.retention,
         produced_by: opening.capture_producer,
         recording_initiator_capability_ref: Some(grant),
-        created_at: arkret_canonical::normalize_timestamp_canonical(chrono::Utc::now()),
+        created_at: arkret_canonical::normalize_timestamp_canonical(
+            arkret_canonical::Timestamp::now(),
+        ),
         deletion_audit: None,
     };
     let upload = frozen
@@ -421,7 +428,12 @@ async fn segment_peer(
             .await
             .unwrap();
         let signed = delivery
-            .sign(&upload, method, key, chrono::Utc::now().timestamp())
+            .sign(
+                &upload,
+                method,
+                key,
+                arkret_canonical::Timestamp::now().as_second(),
+            )
             .unwrap();
         let body = signed.body.parts().concat();
         let request = signed.request;
