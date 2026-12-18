@@ -241,4 +241,271 @@ async fn independent_coland_peer() {
         .unwrap_err();
     println!("Re-signed frozen request: {err}");
     assert!(err.to_string().contains("403"));
+    if std::env::var_os("CADRA_TEST_SEGMENT").is_some() {
+        println!("CADRA_WAITING");
+        std::io::stdout().flush().unwrap();
+        segment_peer(
+            CaptureDelivery {
+                idempotency_key: "accepted-segment",
+                ..delivery
+            },
+            &client,
+            &method,
+            &key,
+        )
+        .await;
+    }
+}
+
+// An inherited private pipe binds this test child to the process that created
+// the closed Realm, verified the original receipts and installed the MLS epoch.
+// No public key-delivery endpoint or production authorization is implied.
+async fn segment_peer(
+    delivery: CaptureDelivery<'_>,
+    client: &reqwest::Client,
+    method: &DidUrl,
+    key: &SigningKey,
+) {
+    use arkret_models_collaboration::events_payloads::call::*;
+    use arkret_wire::{CommittedEventFullView, EventKind, GrantId};
+    use std::io::{BufRead, Read, Write};
+    let mut input = std::io::stdin().lock();
+    let mut line = String::new();
+    input.read_line(&mut line).unwrap();
+    let (start, context, deadline, length): (
+        CommittedEventFullView,
+        CallRecordingEncryptionContext,
+        chrono::DateTime<chrono::Utc>,
+        usize,
+    ) = serde_json::from_str(&line).unwrap();
+    assert_eq!(start.commit.event_ref, start.event.event_id);
+    assert_eq!(start.event.kind, EventKind::CallRecordingStart);
+    let opening: CallRecordingStartPayload =
+        serde_json::from_value(serde_json::json!(start.event.payload)).unwrap();
+    assert_eq!(opening.capture_kind, RecordingCaptureKind::Recording);
+    assert_eq!(opening.mode, RecordingMode::AudioOnly);
+    assert_eq!(
+        opening.capture_producer,
+        CaptureProducer::MediaService {
+            service_id: delivery.source.clone()
+        }
+    );
+    assert_eq!(
+        context,
+        CallRecordingEncryptionContext {
+            scope_ref: start.event.scope_ref.clone(),
+            call_id: opening.call_id.clone(),
+            recording_id: opening.recording_id.clone(),
+            recording_start_event_id: start.event.event_id.clone(),
+            origin: CaptureOrigin::MediaService {
+                focus_id: "recording-focus".into(),
+                media_service_id: delivery.source.clone()
+            }
+        }
+    );
+    let grant = GrantId::new(
+        start
+            .event
+            .authorization_ref
+            .as_ref()
+            .unwrap()
+            .as_str()
+            .to_owned(),
+    )
+    .unwrap();
+    assert!(
+        length > 0
+            && length <= 65536
+            && chrono::Utc::now() < deadline
+            && deadline <= start.commit.committed_at + chrono::Duration::seconds(30)
+    );
+    let mut segment = zeroize::Zeroizing::new([0u8; 32]);
+    input.read_exact(&mut *segment).unwrap();
+    let mut audio = zeroize::Zeroizing::new(vec![0; length]);
+    input.read_exact(&mut audio).unwrap();
+    assert!(audio.starts_with(b"OggS") && chrono::Utc::now() < deadline);
+    let encoder = RecordingStreamEncoder::fresh(
+        *segment,
+        context,
+        opening.capture_metadata.key_ref.unwrap(),
+        1024,
+        "audio/ogg".into(),
+        arkret_canonical::canonical::DigestSuite::Sha256,
+    )
+    .unwrap();
+    drop(segment);
+    let mut spool = crate::RecordingSpool::new(encoder, 131072.try_into().unwrap());
+    spool.push(&audio).unwrap();
+    drop(audio);
+    let frozen = spool.finish().unwrap();
+    assert!(chrono::Utc::now() < deadline);
+    println!("CADRA_SEALED");
+    std::io::stdout().flush().unwrap();
+    line.clear();
+    input.read_line(&mut line).unwrap();
+    let stop: CommittedEventFullView = serde_json::from_str(&line).unwrap();
+    assert_eq!(stop.commit.event_ref, stop.event.event_id);
+    assert_eq!(stop.event.kind, EventKind::CallState);
+    assert_eq!(stop.commit.stream_ref, start.commit.stream_ref);
+    assert!(stop.commit.stream_position > start.commit.stream_position);
+    assert_eq!(
+        serde_json::json!(stop.event.payload),
+        serde_json::json!({"call_id":opening.call_id,"recording_transition":{"recording_id":opening.recording_id,"from":"recording","to":"stopped"}})
+    );
+    let output = frozen.descriptor();
+    let artifact = CallRecordingArtifact {
+        schema: CallRecordingArtifact::SCHEMA.into(),
+        scope_ref: start.event.scope_ref,
+        call_id: opening.call_id,
+        recording_id: opening.recording_id,
+        recording_start_event_id: start.event.event_id.clone(),
+        blob_ref: output.blob_ref().clone(),
+        size_bytes: output.size_bytes(),
+        duration_ms: 250,
+        media_type: output.media_type().into(),
+        encryption: output.encryption().clone(),
+        retention_policy_id: None,
+        retention: opening.capture_metadata.retention,
+        produced_by: opening.capture_producer,
+        recording_initiator_capability_ref: Some(grant),
+        created_at: arkret_canonical::normalize_timestamp_canonical(chrono::Utc::now()),
+        deletion_audit: None,
+    };
+    let upload = frozen
+        .prepare_upload(artifact, stop.commit.commit_id.clone(), delivery.source)
+        .unwrap();
+    if std::env::var("CADRA_TEST_SEGMENT").unwrap() == "during" {
+        use tokio_rustls::rustls::{
+            self,
+            pki_types::{CertificateDer, pem::PemObject},
+        };
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_file_iter(std::env::var("SSL_CERT_FILE").unwrap()).unwrap()
+        {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let config = rustls::ClientConfig::builder_with_provider(
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let socket = tokio::net::TcpStream::connect((
+            "127.0.0.1",
+            delivery.endpoint.port_or_known_default().unwrap(),
+        ))
+        .await
+        .unwrap();
+        let mut tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+            .connect("127.0.0.1".try_into().unwrap(), socket)
+            .await
+            .unwrap();
+        let signed = delivery
+            .sign(&upload, method, key, chrono::Utc::now().timestamp())
+            .unwrap();
+        let body = signed.body.parts().concat();
+        let request = signed.request;
+        let mut head = format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            request.path,
+            request.authority,
+            body.len()
+        );
+        for (name, value) in request.headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        tls.write_all(head.as_bytes()).await.unwrap();
+        let split = body.len() - frozen.ciphertext().len() / 2;
+        tls.write_all(&body[..split]).await.unwrap();
+        tls.flush().await.unwrap();
+        println!("CADRA_PARTIAL");
+        std::io::stdout().flush().unwrap();
+        line.clear();
+        input.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "revoked");
+        tls.write_all(&body[split..]).await.unwrap();
+        tls.flush().await.unwrap();
+        let mut status = [0; 12];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tls.read_exact(&mut status),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&status, b"HTTP/1.1 403");
+    } else {
+        let first = delivery
+            .send_once(client, &upload, method, key)
+            .await
+            .unwrap();
+        let retry = delivery
+            .send_once(client, &upload, method, key)
+            .await
+            .unwrap();
+        assert_eq!(serde_json::json!(first), serde_json::json!(retry));
+        println!("CADRA_RECEIPT={}", output.blob_ref());
+        std::io::stdout().flush().unwrap();
+        line.clear();
+        input.read_line(&mut line).unwrap();
+        let head: arkret_wire::StreamCommitId = serde_json::from_str(&line).unwrap();
+        let signed = UploadedCapture::new(
+            &upload,
+            first,
+            delivery.source,
+            method,
+            key,
+            stop.commit.committed_at,
+        )
+        .sign_recording_ready(
+            &start.commit,
+            &stop.commit,
+            key,
+            |artifact, opening, closing| {
+                if closing.commit_id != head
+                    || closing.previous_commit_ref.as_ref() != Some(&opening.commit_id)
+                    || artifact.blob_ref != *output.blob_ref()
+                {
+                    return Err(WireError::Protocol(
+                        "isolated authorization cut changed".into(),
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        println!("CADRA_READY={}", serde_json::json!(signed.into_event()));
+        std::io::stdout().flush().unwrap();
+        line.clear();
+        input.read_line(&mut line).unwrap();
+        let revoked: CommittedEventFullView = serde_json::from_str(&line).unwrap();
+        assert_eq!(revoked.event.kind, EventKind::CapabilityRevoke);
+        assert_eq!(revoked.commit.previous_commit_ref.as_ref(), Some(&head));
+        let denied = UploadedCapture::new(
+            &upload,
+            retry,
+            delivery.source,
+            method,
+            key,
+            stop.commit.committed_at,
+        )
+        .sign_recording_ready(&start.commit, &stop.commit, key, |artifact, _, _| {
+            if revoked.event.payload["grant_id"]
+                == serde_json::json!(artifact.recording_initiator_capability_ref)
+            {
+                return Err(WireError::Protocol("recording grant revoked".into()));
+            }
+            Ok(())
+        });
+        assert!(
+            matches!(denied,Err(WireError::Protocol(reason)) if reason=="recording grant revoked")
+        );
+    }
+    let err = delivery
+        .send_once(client, &upload, method, key)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("403"));
 }
