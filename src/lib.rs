@@ -1,5 +1,5 @@
-//! Local preparation of recording ciphertext. This crate does not grant media
-//! ingress, authorize captures, upload blobs, or publish call state.
+//! Recording ciphertext preparation and signed HTTPS delivery.
+//! Media ingress and capture authorization remain the caller’s responsibility.
 
 pub mod delivery;
 

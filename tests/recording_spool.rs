@@ -136,6 +136,8 @@ fn service_signature_covers_the_complete_multipart_and_retry_key() {
     let key = signing_key_from_seed(&[11; 32]);
     let id = DidUrl::new("did:web:media.example#signing").unwrap();
     let now = 1_800_000_000;
+    let borrowed = DidUrl::new("did:web:governor.example#signing").unwrap();
+    assert!(delivery.sign(&upload, &borrowed, &key, now).is_err());
     let attempt = delivery.sign(&upload, &id, &key, now).unwrap();
     let req = attempt.request;
     let policy = SignatureVerificationPolicy::for_scenario(

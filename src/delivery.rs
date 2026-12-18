@@ -1,6 +1,6 @@
 //! Construct a single upload attempt. The caller supplies the currently
 //! verified governor endpoint and the independent producer credential.
-//! No transport or credential lookup is performed by this module.
+//! Redirects, ambient proxies and automatic retries are disabled.
 use arkret_canonical::{base64_standard_encode, canonical::sha256_bytes_from_slices};
 use arkret_models_collaboration::objects::capture_blob::{CaptureBlobUpload, CaptureMultipart};
 use arkret_signatures::http_signature::{
@@ -24,6 +24,9 @@ pub struct SignedUpload<'a> {
     pub body: CaptureMultipart<'a>,
 }
 
+mod ready;
+pub use ready::UploadedCapture;
+
 impl CaptureDelivery<'_> {
     pub fn sign<'a>(
         &self,
@@ -35,7 +38,17 @@ impl CaptureDelivery<'_> {
         upload.artifact().validate_service(self.source)?;
         let op = ServiceOperationId::EdgeCaptureBlobCommandUploadV1.descriptor();
         let url = self.endpoint;
-        if url.scheme() != "https"
+        let controller = key_id
+            .as_str()
+            .split_once('#')
+            .filter(|(_, fragment)| !fragment.is_empty())
+            .ok_or_else(|| WireError::Protocol("missing service verification method".into()))?
+            .0;
+        let controller = arkret_wire::Did::new(controller)?;
+        if arkret_wire::project_did_to_core_id(&controller)? != *self.source
+            || self.source == self.destination
+            || self.idempotency_key.len() > 512
+            || url.scheme() != "https"
             || !url.username().is_empty()
             || url.password().is_some()
             || url.host().is_none()
@@ -105,3 +118,128 @@ impl CaptureDelivery<'_> {
         Ok(SignedUpload { request, body })
     }
 }
+
+/// Attempt one delivery using a route established independently from the
+/// current parent authority. A retry must repeat discovery and sign afresh.
+impl CaptureDelivery<'_> {
+    pub async fn upload(
+        &self,
+        upload: &CaptureBlobUpload<'_>,
+        route: &arkret_models_identity::ServiceResolutionProjection,
+        description: &arkret_models_discovery::ServiceDescribe,
+        stopped_at: chrono::DateTime<chrono::Utc>,
+        key_id: &DidUrl,
+        key: &SigningKey,
+    ) -> Result<UploadedCapture> {
+        use arkret_wire::{BindingKind, ServiceKind};
+        let op = ServiceOperationId::EdgeCaptureBlobCommandUploadV1;
+        description.validate_route_projection(route)?;
+        let target = Url::parse(&route.base_url)
+            .and_then(|base| base.join(op.descriptor().http_path))
+            .map_err(|_| WireError::Protocol("invalid Station origin".into()))?;
+        if description.service_kind != ServiceKind::Station
+            || &route.service_id != self.destination
+            || description.trust_domain.as_str() != self.destination_domain
+            || &target != self.endpoint
+            || !description.supports_operation_binding(op, BindingKind::HttpJson)
+            || description
+                .limits
+                .blob_max_bytes
+                .is_none_or(|limit| upload.artifact().commitment().1 > limit)
+        {
+            return Err(WireError::Protocol(
+                "unavailable capture upload route".into(),
+            ));
+        }
+        let remaining = chrono::Duration::seconds(120) - (chrono::Utc::now() - stopped_at);
+        if remaining <= chrono::Duration::zero() || remaining > chrono::Duration::seconds(120) {
+            return Err(WireError::Protocol(
+                "capture outside finalization window".into(),
+            ));
+        }
+        tokio::time::timeout(
+            remaining
+                .to_std()
+                .map_err(|_| WireError::Protocol("capture time".into()))?,
+            async {
+                let guard = arkret_egress_reqwest::EgressGuard::public_https();
+                let locked = guard
+                    .lock_url_async(self.endpoint, op.as_str())
+                    .await
+                    .map_err(|_| WireError::Protocol("capture egress refused".into()))?;
+                let client = locked
+                    .apply_to_client_builder(
+                        guard.apply_to_client_builder(reqwest::Client::builder()),
+                    )
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never())
+                    .build()
+                    .map_err(transport_error)?;
+                let response = self.send_once(&client, upload, key_id, key).await?;
+                Ok(UploadedCapture::new(
+                    upload,
+                    response,
+                    self.source,
+                    key_id,
+                    key,
+                    stopped_at,
+                ))
+            },
+        )
+        .await
+        .map_err(|_| WireError::Protocol("capture finalization expired".into()))?
+    }
+    async fn send_once(
+        &self,
+        client: &reqwest::Client,
+        upload: &CaptureBlobUpload<'_>,
+        key_id: &DidUrl,
+        key: &SigningKey,
+    ) -> Result<arkret_models_collaboration::objects::blob::BlobUploadResponseBody> {
+        let signed = self.sign(upload, key_id, key, chrono::Utc::now().timestamp())?;
+        let mut post = client.post(self.endpoint.clone());
+        for (name, value) in signed.request.headers {
+            post = post.header(name, value);
+        }
+        let mut response = post
+            .body(signed.body.parts().concat())
+            .send()
+            .await
+            .map_err(transport_error)?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(WireError::Protocol(format!(
+                "capture upload rejected ({})",
+                response.status()
+            )));
+        }
+        if response
+            .headers()
+            .get("content-type")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            != Some("application/json")
+        {
+            return Err(WireError::Protocol(
+                "invalid capture upload response type".into(),
+            ));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+            if bytes.len() + chunk.len() > 16384 {
+                return Err(WireError::Protocol("oversized upload response".into()));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let outcome = serde_json::from_slice(&bytes)
+            .map_err(|_| WireError::Protocol("invalid capture upload response".into()))?;
+        upload.check_response(&outcome)?;
+        Ok(outcome)
+    }
+}
+fn transport_error(error: reqwest::Error) -> WireError {
+    WireError::Protocol(format!("capture transport: {}", error.without_url()))
+}
+
+#[cfg(test)]
+mod tests;
