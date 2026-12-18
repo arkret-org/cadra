@@ -210,6 +210,7 @@ async fn independent_coland_peer() {
         reqwest::Certificate::from_pem(&std::fs::read(env("SSL_CERT_FILE")).unwrap()).unwrap();
     let client = reqwest::Client::builder()
         .https_only(true)
+        .pool_max_idle_per_host(0)
         .no_proxy()
         .add_root_certificate(root)
         .redirect(reqwest::redirect::Policy::none())
@@ -480,6 +481,9 @@ async fn segment_peer(
         std::io::stdout().flush().unwrap();
         line.clear();
         input.read_line(&mut line).unwrap();
+        if line.trim() == "complete" {
+            return;
+        }
         let revoked: CommittedEventFullView = serde_json::from_str(&line).unwrap();
         assert_eq!(revoked.event.kind, EventKind::CapabilityRevoke);
         assert_eq!(revoked.commit.previous_commit_ref.as_ref(), Some(&head));
