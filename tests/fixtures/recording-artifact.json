@@ -1,0 +1,45 @@
+{
+  "schema": "ak.schema.call_recording_artifact.v1",
+  "scope_ref": {
+    "kind": "realm",
+    "realm_id": "ak:realm:AXhKITzz2LgqYwjEx7_O3gNJ1DFsB6563X_fKZ-Lqk1X"
+  },
+  "call_id": "ak:call:AfVVUsi9-2OmlMwAfpue7PUAuIAvjpj__E29IFalqvPK",
+  "recording_id": "recording-segment",
+  "recording_start_event_id": "ak:event:ASz-pcncEH4wLgX4ZxRW2LWbO7IG5K3xlO1MGm04jLlP",
+  "blob_ref": "ak:blob:sha256:204c6379cdb67a17885810ccca60a1c3bfe235916b98c7e795cbfaf3b5c7b0e4",
+  "size_bytes": 1073,
+  "duration_ms": 12,
+  "media_type": "audio/ogg",
+  "encryption": {
+    "encryption_algorithm": "mls_exporter_aead_xchacha20poly1305_stream",
+    "exporter_label": "ak.rtc-recording-key/v1",
+    "context": {
+      "scope_ref": {
+        "kind": "realm",
+        "realm_id": "ak:realm:AXhKITzz2LgqYwjEx7_O3gNJ1DFsB6563X_fKZ-Lqk1X"
+      },
+      "call_id": "ak:call:AfVVUsi9-2OmlMwAfpue7PUAuIAvjpj__E29IFalqvPK",
+      "focus_id": "fra-1",
+      "recording_id": "recording-segment",
+      "media_service_id": "ak:did_core:web:media.example",
+      "recording_start_event_id": "ak:event:ASz-pcncEH4wLgX4ZxRW2LWbO7IG5K3xlO1MGm04jLlP"
+    },
+    "key_ref": {
+      "algorithm": "MLS",
+      "group_state_ref": "ak:event:Afxo20knrlp2e1BHmy38RD6AiQQWgmCmG-dlctIZsb7S"
+    },
+    "nonce_prefix": "AAECAwQFBgcICQoLDA0ODxAREg",
+    "segment_bytes": 1024
+  },
+  "retention": {
+    "consent_confirmed": true,
+    "retention_expires_at": "2027-09-20T00:00:00.000Z"
+  },
+  "produced_by": {
+    "kind": "media_service",
+    "service_id": "ak:did_core:web:media.example"
+  },
+  "recording_initiator_capability_grant_id": "ak:grant:ATUc-Q9TpKG--0BjqVSEOhcWjKpZ8WxhJJMjzWKojpc7",
+  "created_at": "2026-09-20T00:00:00.021Z"
+}
