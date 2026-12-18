@@ -1,7 +1,7 @@
 //! Single-use Cadra worker for a co-located, TLS-authenticated governor.
 //! The trusted supervisor owns stdin/out, registers this worker's public key,
 //! verifies original receipts, and holds the authorization fence through use.
-//! No listener, user credentials, Station configuration or persistent spool.
+//! No listener, user credentials, Station configuration or plaintext spool.
 use super::*;
 use arkret_crypto::call_recording::RecordingStreamEncoder;
 use arkret_models_collaboration::events_payloads::call::*;
@@ -100,10 +100,15 @@ pub async fn run() -> WorkerResult<()> {
         .timeout(std::time::Duration::from_secs(15))
         .build()?;
     let mut seed = Zeroizing::new([0; 32]);
-    getrandom::fill(&mut *seed).map_err(|_| "entropy unavailable")?;
+    let mut input = std::io::stdin().lock();
+    let provisioned = std::env::var("CADRA_KEY_PIPE").as_deref() == Ok("1");
+    if provisioned {
+        input.read_exact(&mut *seed)?;
+    } else {
+        getrandom::fill(&mut *seed).map_err(|_| "entropy unavailable")?;
+    }
     let key = signing_key_from_seed(&seed);
     drop(seed);
-    let mut input = std::io::stdin().lock();
     println!(
         "CADRA_PUBLIC={}",
         arkret_canonical::ed25519_pubkey_to_did_key_multibase(key.verifying_key().as_bytes())
@@ -118,83 +123,154 @@ pub async fn run() -> WorkerResult<()> {
     if line.trim() == "abort" {
         return Ok(());
     }
-    let (start, context, deadline, length, duration_ms): (
-        CommittedEventFullView,
-        CallRecordingEncryptionContext,
-        DateTime<Utc>,
-        usize,
-        u64,
-    ) = serde_json::from_str(&line)?;
-    original(&start, EventKind::CallRecordingStart)?;
+    let binding = serde_json::json!([
+        1,
+        method,
+        endpoint.as_str(),
+        destination,
+        domain,
+        env("CADRA_FOCUS")?,
+        arkret_canonical::ed25519_pubkey_to_did_key_multibase(key.verifying_key().as_bytes())
+    ]);
+    let resume = std::env::var("CADRA_RESUME_INTENT").ok();
+    let (start, stop, artifact, ciphertext) = if let Some(handle) = &resume {
+        if !provisioned || handle.len() != 64 || !handle.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid intent".into());
+        }
+        let path = outbox.join(format!("{handle}.intent"));
+        if !path.symlink_metadata()?.is_file() {
+            return Err("invalid spool".into());
+        }
+        let mut data = Vec::new();
+        std::fs::File::open(path)?
+            .take(4194305)
+            .read_to_end(&mut data)?;
+        if data.len() > 4194304 || arkret_canonical::canonical::sha256_hex(&data) != *handle {
+            return Err("intent changed".into());
+        }
+        let (saved, start, stop, artifact, encoded): (
+            serde_json::Value,
+            CommittedEventFullView,
+            CommittedEventFullView,
+            CallRecordingArtifact,
+            String,
+        ) = serde_json::from_slice(&data)?;
+        if saved != binding
+            || serde_json::from_str::<StreamCommitId>(&line)? != stop.commit.commit_id
+        {
+            return Err("job changed".into());
+        }
+        original(&start, EventKind::CallRecordingStart)?;
+        (
+            start,
+            stop,
+            artifact,
+            arkret_canonical::base64url_decode(&encoded)?,
+        )
+    } else {
+        let (start, context, deadline, length, duration_ms): (
+            CommittedEventFullView,
+            CallRecordingEncryptionContext,
+            DateTime<Utc>,
+            usize,
+            u64,
+        ) = serde_json::from_str(&line)?;
+        original(&start, EventKind::CallRecordingStart)?;
+        let opening: CallRecordingStartPayload =
+            serde_json::from_value(serde_json::json!(start.event.payload))?;
+        if opening.capture_kind != RecordingCaptureKind::Recording
+            || opening.mode != RecordingMode::AudioOnly
+            || opening.capture_producer
+                != (CaptureProducer::MediaService {
+                    service_id: source.clone(),
+                })
+            || context.scope_ref != start.event.scope_ref
+            || context.call_id != opening.call_id
+            || context.recording_id != opening.recording_id
+            || context.recording_start_event_id != start.event.event_id
+            || !matches!(&context.origin, CaptureOrigin::MediaService{media_service_id,focus_id}
+            if media_service_id==&source && focus_id==&env("CADRA_FOCUS")?)
+            || !(1..=1048576).contains(&length)
+            || !(1..=30000).contains(&duration_ms)
+            || deadline > start.commit.committed_at + chrono::Duration::seconds(30)
+            || Utc::now() < start.commit.committed_at
+            || Utc::now() >= deadline
+        {
+            return Err("capture fence refused".into());
+        }
+        let grant = GrantId::new(
+            start
+                .event
+                .authorization_ref
+                .as_ref()
+                .ok_or("grant missing")?
+                .as_str()
+                .to_owned(),
+        )?;
+        let mut segment = Zeroizing::new([0u8; 32]);
+        input.read_exact(&mut *segment)?;
+        let mut audio = Zeroizing::new(vec![0u8; length]);
+        input.read_exact(&mut audio)?;
+        if !audio.starts_with(b"OggS") || Utc::now() >= deadline {
+            return Err("input refused".into());
+        }
+        let encoder = RecordingStreamEncoder::fresh(
+            *segment,
+            context.clone(),
+            opening
+                .capture_metadata
+                .key_ref
+                .clone()
+                .ok_or("no MLS reference")?,
+            1024,
+            "audio/ogg".into(),
+            arkret_canonical::canonical::DigestSuite::Sha256,
+        )?;
+        drop(segment);
+        // The supervisor binds the single inherited pipe to the selected RTC track.
+        let lease = crate::track::TrackLease {
+            context: &context,
+            metadata: &opening.capture_metadata,
+            grant: &grant,
+            track: "supervised-pipe",
+            deadline,
+        };
+        let writer = crate::track::TrackWriter::new(encoder, 2097152.try_into()?, lease)?;
+        let writer = writer.push(Some(lease), "supervised-pipe", &audio)?;
+        drop(audio);
+        let frozen = writer.finish(Some(lease))?;
+        if Utc::now() >= deadline {
+            return Err("capture expired".into());
+        }
+        println!("CADRA_SEALED");
+        std::io::stdout().flush()?;
+        let stop: CommittedEventFullView = serde_json::from_str(&read_control(&mut input)?)?;
+        let output = frozen.descriptor();
+        let artifact = CallRecordingArtifact {
+            schema: CallRecordingArtifact::SCHEMA.into(),
+            scope_ref: start.event.scope_ref.clone(),
+            call_id: opening.call_id,
+            recording_id: opening.recording_id,
+            recording_start_event_id: start.event.event_id.clone(),
+            blob_ref: output.blob_ref().clone(),
+            size_bytes: output.size_bytes(),
+            duration_ms,
+            media_type: output.media_type().into(),
+            encryption: output.encryption().clone(),
+            retention_policy_id: None,
+            retention: opening.capture_metadata.retention,
+            produced_by: opening.capture_producer,
+            recording_initiator_capability_ref: Some(grant),
+            created_at: arkret_canonical::normalize_timestamp_canonical(Utc::now()),
+            deletion_audit: None,
+        };
+
+        frozen.prepare_upload(artifact.clone(), stop.commit.commit_id.clone(), &source)?;
+        (start, stop, artifact, frozen.ciphertext().to_vec())
+    };
     let opening: CallRecordingStartPayload =
         serde_json::from_value(serde_json::json!(start.event.payload))?;
-    if opening.capture_kind != RecordingCaptureKind::Recording
-        || opening.mode != RecordingMode::AudioOnly
-        || opening.capture_producer
-            != (CaptureProducer::MediaService {
-                service_id: source.clone(),
-            })
-        || context.scope_ref != start.event.scope_ref
-        || context.call_id != opening.call_id
-        || context.recording_id != opening.recording_id
-        || context.recording_start_event_id != start.event.event_id
-        || !matches!(&context.origin, CaptureOrigin::MediaService{media_service_id,focus_id}
-            if media_service_id==&source && focus_id==&env("CADRA_FOCUS")?)
-        || !(1..=1048576).contains(&length)
-        || !(1..=30000).contains(&duration_ms)
-        || deadline > start.commit.committed_at + chrono::Duration::seconds(30)
-        || Utc::now() < start.commit.committed_at
-        || Utc::now() >= deadline
-    {
-        return Err("capture fence refused".into());
-    }
-    let grant = GrantId::new(
-        start
-            .event
-            .authorization_ref
-            .as_ref()
-            .ok_or("grant missing")?
-            .as_str()
-            .to_owned(),
-    )?;
-    let mut segment = Zeroizing::new([0u8; 32]);
-    input.read_exact(&mut *segment)?;
-    let mut audio = Zeroizing::new(vec![0u8; length]);
-    input.read_exact(&mut audio)?;
-    if !audio.starts_with(b"OggS") || Utc::now() >= deadline {
-        return Err("input refused".into());
-    }
-    let encoder = RecordingStreamEncoder::fresh(
-        *segment,
-        context.clone(),
-        opening
-            .capture_metadata
-            .key_ref
-            .clone()
-            .ok_or("no MLS reference")?,
-        1024,
-        "audio/ogg".into(),
-        arkret_canonical::canonical::DigestSuite::Sha256,
-    )?;
-    drop(segment);
-    // The supervisor binds the single inherited pipe to the selected RTC track.
-    let lease = crate::track::TrackLease {
-        context: &context,
-        metadata: &opening.capture_metadata,
-        grant: &grant,
-        track: "supervised-pipe",
-        deadline,
-    };
-    let writer = crate::track::TrackWriter::new(encoder, 2097152.try_into()?, lease)?;
-    let writer = writer.push(Some(lease), "supervised-pipe", &audio)?;
-    drop(audio);
-    let frozen = writer.finish(Some(lease))?;
-    if Utc::now() >= deadline {
-        return Err("capture expired".into());
-    }
-    println!("CADRA_SEALED");
-    std::io::stdout().flush()?;
-    let stop: CommittedEventFullView = serde_json::from_str(&read_control(&mut input)?)?;
+
     original(&stop, EventKind::CallState)?;
     let now = Utc::now();
     if stop.commit.stream_ref != start.commit.stream_ref
@@ -207,26 +283,44 @@ pub async fn run() -> WorkerResult<()> {
     {
         return Err("stop cut changed".into());
     }
-    let output = frozen.descriptor();
-    let artifact = CallRecordingArtifact {
-        schema: CallRecordingArtifact::SCHEMA.into(),
-        scope_ref: start.event.scope_ref,
-        call_id: opening.call_id,
-        recording_id: opening.recording_id,
-        recording_start_event_id: start.event.event_id.clone(),
-        blob_ref: output.blob_ref().clone(),
-        size_bytes: output.size_bytes(),
-        duration_ms,
-        media_type: output.media_type().into(),
-        encryption: output.encryption().clone(),
-        retention_policy_id: None,
-        retention: opening.capture_metadata.retention,
-        produced_by: opening.capture_producer,
-        recording_initiator_capability_ref: Some(grant),
-        created_at: arkret_canonical::normalize_timestamp_canonical(now),
-        deletion_audit: None,
+
+    let blob = artifact.blob_ref.clone();
+    let upload = CaptureBlobUpload::new(
+        crate::CaptureBlobArtifact::Recording(Box::new(artifact.clone())),
+        stop.commit.commit_id.clone(),
+        &ciphertext,
+        &source,
+    )?;
+    let intent = if provisioned {
+        let digest = if let Some(handle) = resume {
+            handle
+        } else {
+            let data = arkret_canonical::canonical_json_bytes(&(
+                binding,
+                &start,
+                &stop,
+                &artifact,
+                arkret_canonical::base64url_encode(&ciphertext),
+            ))?;
+            let handle = arkret_canonical::canonical::sha256_hex(&data);
+            persist(&outbox, &format!("{handle}.intent"), &data)?;
+            handle
+        };
+        // OS releases this lock on crash. Only one process can finalize an intent.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(outbox.join(format!("{digest}.intent")))?;
+        lock.try_lock()?;
+        if outbox.join(format!("{digest}.signed")).try_exists()? {
+            return Err("already signed".into());
+        }
+        println!("CADRA_INTENT={digest}");
+        std::io::stdout().flush()?;
+        Some((digest, lock))
+    } else {
+        None
     };
-    let upload = frozen.prepare_upload(artifact, stop.commit.commit_id.clone(), &source)?;
     let delivery = CaptureDelivery {
         source: &source,
         destination: &destination,
@@ -237,7 +331,7 @@ pub async fn run() -> WorkerResult<()> {
     };
     let mut receipt = delivery.send_once(&client, &upload, &method, &key).await?;
     loop {
-        println!("CADRA_RECEIPT={}", output.blob_ref());
+        println!("CADRA_RECEIPT={}", &blob);
         std::io::stdout().flush()?;
         let (head, retry): (StreamCommitId, bool) =
             serde_json::from_str(&read_control(&mut input)?)?;
@@ -264,7 +358,7 @@ pub async fn run() -> WorkerResult<()> {
         stop.commit.committed_at,
     )
     .sign_recording_ready(&start.commit, &stop.commit, &key, |artifact, _, _| {
-        if artifact.blob_ref != *output.blob_ref() {
+        if artifact.blob_ref != blob {
             return Err(WireError::Protocol("changed recording".into()));
         }
         Ok(())
@@ -274,6 +368,20 @@ pub async fn run() -> WorkerResult<()> {
         return Err("oversized Ready".into());
     }
     let handle = arkret_canonical::canonical::sha256_hex(&bytes);
+    persist(&outbox, &format!("{handle}.json"), &bytes)?;
+    if let Some((intent, _lock)) = intent {
+        persist(&outbox, &format!("{intent}.signed"), handle.as_bytes())?;
+    }
+    println!("CADRA_HANDLE={handle}");
+    println!("CADRA_READY={}", std::str::from_utf8(&bytes)?);
+    std::io::stdout().flush()?;
+    if read_control(&mut input)?.trim() != "complete" {
+        return Err("delivery incomplete".into());
+    }
+    Ok(())
+}
+
+fn persist(outbox: &std::path::Path, name: &str, bytes: &[u8]) -> WorkerResult<()> {
     let mut options = std::fs::OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -281,19 +389,13 @@ pub async fn run() -> WorkerResult<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let pending = outbox.join(format!("{handle}.pending"));
+    let pending = outbox.join(format!("{name}.pending"));
     let mut file = options.open(&pending)?;
-    file.write_all(&bytes)?;
+    file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(pending, outbox.join(format!("{handle}.json")))?;
+    std::fs::rename(pending, outbox.join(name))?;
     #[cfg(unix)]
-    std::fs::File::open(&outbox)?.sync_all()?;
-    println!("CADRA_HANDLE={handle}");
-    println!("CADRA_READY={}", std::str::from_utf8(&bytes)?);
-    std::io::stdout().flush()?;
-    if read_control(&mut input)?.trim() != "complete" {
-        return Err("delivery incomplete".into());
-    }
+    std::fs::File::open(outbox)?.sync_all()?;
     Ok(())
 }
