@@ -24,7 +24,7 @@ fn read_control(input: &mut impl BufRead) -> WorkerResult<String> {
 
 fn original(row: &CommittedEventFullView, kind: EventKind) -> WorkerResult<()> {
     row.validate_shape()?;
-    row.commit.verify_commit_id_matches_content()?;
+    row.commit.validate_content_address()?;
     row.event
         .verify_event_id_matches_content_with_digest_suite(
             row.event.event_id.digest_suite_code().digest_suite(),
