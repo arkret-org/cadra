@@ -3,6 +3,8 @@ import ctypes
 import os
 from pathlib import Path
 import secrets
+import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -46,6 +48,24 @@ def persist(path, data):
             os.close(fd)
 
 
+def systemd_seed(path):
+    require(path.is_absolute())
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+        info = os.fstat(file.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_size == 32)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            # DynamicUser credentials are root-owned. The group bits encode
+            # the ACL mask. Accept only the exact per-UID read-only grant.
+            require(info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o440)
+            acl = os.getxattr(file.fileno(), "system.posix_acl_access")
+            require(struct.unpack("<I", acl[:4]) == (2,))
+            undefined = 0xffffffff
+            require(list(struct.iter_unpack("<HHI", acl[4:])) == [
+                (1, 4, undefined), (2, 4, os.geteuid()), (4, 0, undefined),
+                (16, 4, undefined), (32, 0, undefined)])
+        return file.read(33)
+
+
 def credential():
     if os.name == "nt":
         path = Path(os.environ["CADRA_PROTECTED_KEY"])
@@ -53,9 +73,7 @@ def credential():
         key = protect(path.read_bytes(), True)
     else:
         path = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "cadra.seed"
-        require(path.is_absolute() and path.is_file() and not path.is_symlink()
-                and not path.stat().st_mode & 0o077)
-        key = path.read_bytes()
+        key = systemd_seed(path)
     require(len(key) == 32)
     return key
 
