@@ -1,12 +1,19 @@
 //! Local preparation of recording ciphertext. This crate does not grant media
 //! ingress, authorize captures, upload blobs, or publish call state.
 
+pub mod delivery;
+
 use std::num::NonZeroUsize;
 
 use arkret_crypto::{
     Error, Result,
     call_recording::{RecordingStreamEncoder, RecordingStreamOutput},
 };
+use arkret_models_collaboration::{
+    events_payloads::call::CallRecordingArtifact,
+    objects::capture_blob::{CaptureBlobArtifact, CaptureBlobUpload},
+};
+use arkret_wire::{DidCoreId, StreamCommitId};
 
 /// One in-memory preparation attempt. The caller must hold the authorized
 /// capture fence when admitting media and must stop admitting bytes on loss of
@@ -64,6 +71,34 @@ impl RecordingSpool {
 }
 
 impl FrozenRecording {
+    /// Bind an already authorized Stop and the original service to these
+    /// exact bytes. Never silently relabel a different capture or epoch.
+    pub fn prepare_upload(
+        &self,
+        mut artifact: CallRecordingArtifact,
+        stop: StreamCommitId,
+        source: &DidCoreId,
+    ) -> arkret_wire::Result<CaptureBlobUpload<'_>> {
+        let encryption = self.descriptor.encryption();
+        if artifact.encryption.context != encryption.context
+            || artifact.encryption.key_ref != encryption.key_ref
+            || artifact.media_type != self.descriptor.media_type()
+        {
+            return Err(arkret_wire::WireError::Protocol(
+                "capture binding changed".into(),
+            ));
+        }
+        artifact.encryption = encryption.clone();
+        artifact.blob_ref = self.descriptor.blob_ref().clone();
+        artifact.size_bytes = self.descriptor.size_bytes();
+        CaptureBlobUpload::new(
+            CaptureBlobArtifact::Recording(Box::new(artifact)),
+            stop,
+            &self.ciphertext,
+            source,
+        )
+    }
+
     pub fn ciphertext(&self) -> &[u8] {
         &self.ciphertext
     }

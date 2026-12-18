@@ -69,3 +69,107 @@ fn final_overflow_has_no_artifact() {
     spool.push(&[7]).unwrap();
     assert!(spool.finish().is_err());
 }
+
+#[test]
+fn upload_binds_the_original_service_and_reuses_frozen_bytes() {
+    use arkret_models_collaboration::objects::capture_blob::CaptureBlobUpload;
+    use arkret_wire::{DidCoreId, StreamCommitId};
+    let (mut spool, artifact) = spool(1100);
+    spool.push(&[9; 1041]).unwrap();
+    let frozen = spool.finish().unwrap();
+    let stop = StreamCommitId::new("ak:stream_commit:AYsM5LR_x_KJQd23F28YjZzrYXonwnS9HlD0_IU-pxcA")
+        .unwrap();
+    let service = DidCoreId::new("ak:did_core:web:media.example").unwrap();
+    let other = DidCoreId::new("ak:did_core:web:other.example").unwrap();
+    assert!(
+        frozen
+            .prepare_upload(artifact.clone(), stop.clone(), &other)
+            .is_err()
+    );
+    let mut changed = artifact.clone();
+    changed.media_type = "video/webm".into();
+    assert!(
+        frozen
+            .prepare_upload(changed, stop.clone(), &service)
+            .is_err()
+    );
+    let upload = frozen
+        .prepare_upload(artifact, stop.clone(), &service)
+        .unwrap();
+    let first = upload.multipart().unwrap();
+    let retry = upload.multipart().unwrap();
+    assert_eq!(first.parts(), retry.parts());
+    assert!(std::ptr::eq(first.parts()[1], frozen.ciphertext()));
+    let head = std::str::from_utf8(first.parts()[0]).unwrap();
+    assert!(head.contains(stop.as_str()));
+    assert!(head.contains(frozen.descriptor().blob_ref().as_str()));
+    let mut corrupt = frozen.ciphertext().to_vec();
+    corrupt[0] ^= 1;
+    assert!(CaptureBlobUpload::new(upload.artifact().clone(), stop, &corrupt, &service).is_err());
+}
+
+#[test]
+fn service_signature_covers_the_complete_multipart_and_retry_key() {
+    use arkret_signatures::http_signature::{
+        HttpSignatureScenario, SignatureVerificationPolicy, signing_key_from_seed,
+        verify_signed_http_message,
+    };
+    use arkret_wire::{DidCoreId, DidUrl, StreamCommitId};
+    use cadra::delivery::CaptureDelivery;
+    let (mut spool, artifact) = spool(1100);
+    spool.push(&[17; 1030]).unwrap();
+    let frozen = spool.finish().unwrap();
+    let source = DidCoreId::new("ak:did_core:web:media.example").unwrap();
+    let stop = StreamCommitId::new("ak:stream_commit:AYsM5LR_x_KJQd23F28YjZzrYXonwnS9HlD0_IU-pxcA")
+        .unwrap();
+    let upload = frozen.prepare_upload(artifact, stop, &source).unwrap();
+    let delivery = CaptureDelivery {
+        source: &source,
+        destination: &DidCoreId::new("ak:did_core:web:governor.example").unwrap(),
+        endpoint: &"https://governor.example:8443/_arkret/edge/capture-blobs/upload"
+            .parse()
+            .unwrap(),
+        source_domain: "media.example",
+        destination_domain: "governor.example",
+        idempotency_key: "frozen-attempt",
+    };
+    let key = signing_key_from_seed(&[11; 32]);
+    let id = DidUrl::new("did:web:media.example#signing").unwrap();
+    let now = 1_800_000_000;
+    let attempt = delivery.sign(&upload, &id, &key, now).unwrap();
+    let req = attempt.request;
+    let policy = SignatureVerificationPolicy::for_scenario(
+        HttpSignatureScenario::ServiceToServiceV1,
+        &[
+            "content-digest",
+            "idempotency-key",
+            "source-trust-domain",
+            "destination-trust-domain",
+        ],
+    )
+    .unwrap();
+    let verify = |headers: Vec<(String, String)>, bytes: &[u8]| {
+        verify_signed_http_message(
+            &req.method,
+            &req.target_uri,
+            &req.authority,
+            &req.path,
+            headers,
+            bytes,
+            &key.verifying_key(),
+            &policy,
+            now,
+        )
+    };
+    let mut body = attempt.body.parts().concat();
+    verify(req.headers.clone(), &body).unwrap();
+    let mut changed = req.headers.clone();
+    changed
+        .iter_mut()
+        .find(|(n, _)| n == "idempotency-key")
+        .unwrap()
+        .1 = "swapped".into();
+    assert!(verify(changed, &body).is_err());
+    body[attempt.body.parts()[0].len()] ^= 1;
+    assert!(verify(req.headers, &body).is_err());
+}

@@ -6,6 +6,6 @@ Cadra 不充当一般 SFU、附件存储或治理站。单段产物密钥不是�
 
 ## 当前实现
 
-`RecordingSpool` 复用 SDK 的 STREAM 录制编码器，限制单次输出大小并冻结同次重试所用的密文字节和描述符。它不提供网络入口或授权；当前代码不启动录制、不上传 Blob，也不发布 Ready。组件测试可运行 `cargo test --locked`，只验证字节边界，不代表真实媒体或服务验收。
+`RecordingSpool` 复用 SDK 的 STREAM 录制编码器，限制单次输出大小并冻结同次重试所用的密文字节和描述符。`CaptureDelivery` 使用独立服务密钥对完整上传请求签名。调用方须验证治理站和实时授权；当前代码不启动录制、不上传 Blob，也不发布 Ready。组件测试可运行 `cargo test --locked`，验证冻结重试、内容承诺和签名边界，不代表真实媒体或服务验收。
 
 规范：[Arkret v1](https://github.com/arkret-org/arkret/tree/main/spec/v1)。工程归口：[2215](https://github.com/arkret-org/cowork/blob/main/tasks/impl-active/2026-12-13-2215-protocol-downstream-calls-and-media.md)。

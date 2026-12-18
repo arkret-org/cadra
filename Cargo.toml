@@ -6,9 +6,13 @@ rust-version = "1.99"
 publish = false
 
 [dependencies]
-arkret-crypto = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "b2c8aae5915a96ca3cc52c64addc175d1cf1726d", default-features = false, features = ["call-recording"] }
+arkret-canonical = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "c9cb8b2f363a18c4098154c28446cd85e28e069b" }
+arkret-crypto = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "c9cb8b2f363a18c4098154c28446cd85e28e069b", default-features = false, features = ["call-recording"] }
+arkret-models-collaboration = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "c9cb8b2f363a18c4098154c28446cd85e28e069b" }
+arkret-signatures = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "c9cb8b2f363a18c4098154c28446cd85e28e069b" }
+arkret-wire = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "c9cb8b2f363a18c4098154c28446cd85e28e069b" }
+ed25519-dalek = { version = "3", default-features = false }
+url = "2"
 
 [dev-dependencies]
-arkret-canonical = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "b2c8aae5915a96ca3cc52c64addc175d1cf1726d" }
-arkret-models-collaboration = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "b2c8aae5915a96ca3cc52c64addc175d1cf1726d" }
 serde_json = "1"
