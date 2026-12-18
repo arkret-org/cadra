@@ -10,6 +10,59 @@ use arkret_wire::{DidCoreId, DidUrl, Result, ServiceOperationId, WireError};
 use ed25519_dalek::SigningKey;
 use url::{Position, Url};
 
+/// Bounded upload failure. Never retain remote detail, headers or raw bodies.
+#[derive(Debug)]
+pub enum UploadError {
+    Protocol(WireError),
+    Transport {
+        timeout: bool,
+        connect: bool,
+    },
+    Rejected {
+        status: u16,
+        problem_type: Option<String>,
+    },
+}
+
+impl From<WireError> for UploadError {
+    fn from(error: WireError) -> Self {
+        Self::Protocol(error)
+    }
+}
+
+impl std::fmt::Display for UploadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Protocol(error) => std::fmt::Display::fmt(error, f),
+            Self::Transport { timeout, connect } => write!(
+                f,
+                "capture transport failure (timeout={timeout}, connect={connect})"
+            ),
+            Self::Rejected {
+                status,
+                problem_type,
+            } => write!(
+                f,
+                "capture upload rejected ({status}): {}",
+                problem_type.as_deref().unwrap_or("unclassified")
+            ),
+        }
+    }
+}
+
+impl std::error::Error for UploadError {}
+
+fn rejection(status: u16, bytes: &[u8]) -> UploadError {
+    let problem_type = serde_json::from_slice::<arkret_wire::Problem>(bytes)
+        .ok()
+        .filter(|problem| problem.status == status)
+        .map(|problem| problem.problem_type);
+    UploadError::Rejected {
+        status,
+        problem_type,
+    }
+}
+
 pub struct CaptureDelivery<'a> {
     pub source: &'a DidCoreId,
     pub destination: &'a DidCoreId,
@@ -131,7 +184,7 @@ impl CaptureDelivery<'_> {
         stopped_at: chrono::DateTime<chrono::Utc>,
         key_id: &DidUrl,
         key: &SigningKey,
-    ) -> Result<UploadedCapture> {
+    ) -> std::result::Result<UploadedCapture, UploadError> {
         use arkret_wire::{BindingKind, ServiceKind};
         let op = ServiceOperationId::EdgeCaptureBlobCommandUploadV1;
         description.validate_route_projection(route)?;
@@ -148,15 +201,11 @@ impl CaptureDelivery<'_> {
                 .blob_max_bytes
                 .is_none_or(|limit| upload.artifact().commitment().1 > limit)
         {
-            return Err(WireError::Protocol(
-                "unavailable capture upload route".into(),
-            ));
+            return Err(WireError::Protocol("unavailable capture upload route".into()).into());
         }
         let remaining = chrono::Duration::seconds(120) - (chrono::Utc::now() - stopped_at);
         if remaining <= chrono::Duration::zero() || remaining > chrono::Duration::seconds(120) {
-            return Err(WireError::Protocol(
-                "capture outside finalization window".into(),
-            ));
+            return Err(WireError::Protocol("capture outside finalization window".into()).into());
         }
         tokio::time::timeout(
             remaining
@@ -197,7 +246,10 @@ impl CaptureDelivery<'_> {
         upload: &CaptureBlobUpload<'_>,
         key_id: &DidUrl,
         key: &SigningKey,
-    ) -> Result<arkret_models_collaboration::objects::blob::BlobUploadResponseBody> {
+    ) -> std::result::Result<
+        arkret_models_collaboration::objects::blob::BlobUploadResponseBody,
+        UploadError,
+    > {
         let signed = self.sign(upload, key_id, key, chrono::Utc::now().timestamp())?;
         let mut post = client.post(self.endpoint.clone());
         for (name, value) in signed.request.headers {
@@ -208,29 +260,35 @@ impl CaptureDelivery<'_> {
             .send()
             .await
             .map_err(transport_error)?;
-        if response.status() != reqwest::StatusCode::OK {
-            return Err(WireError::Protocol(format!(
-                "capture upload rejected ({})",
-                response.status()
-            )));
-        }
-        if response
+        let status = response.status();
+        let media_type = response
             .headers()
             .get("content-type")
             .and_then(|h| h.to_str().ok())
             .and_then(|s| s.split(';').next())
-            != Some("application/json")
+            .unwrap_or("")
+            .trim();
+        if status != reqwest::StatusCode::OK
+            && !media_type.eq_ignore_ascii_case("application/problem+json")
         {
-            return Err(WireError::Protocol(
-                "invalid capture upload response type".into(),
-            ));
+            return Err(rejection(status.as_u16(), &[]));
+        }
+        if status == reqwest::StatusCode::OK && !media_type.eq_ignore_ascii_case("application/json")
+        {
+            return Err(WireError::Protocol("invalid capture upload response type".into()).into());
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
-            if bytes.len() + chunk.len() > 16384 {
-                return Err(WireError::Protocol("oversized upload response".into()));
+            if chunk.len() > 16384 - bytes.len() {
+                if status != reqwest::StatusCode::OK {
+                    return Err(rejection(status.as_u16(), &[]));
+                }
+                return Err(WireError::Protocol("oversized upload response".into()).into());
             }
             bytes.extend_from_slice(&chunk);
+        }
+        if status != reqwest::StatusCode::OK {
+            return Err(rejection(status.as_u16(), &bytes));
         }
         let outcome = serde_json::from_slice(&bytes)
             .map_err(|_| WireError::Protocol("invalid capture upload response".into()))?;
@@ -238,8 +296,11 @@ impl CaptureDelivery<'_> {
         Ok(outcome)
     }
 }
-fn transport_error(error: reqwest::Error) -> WireError {
-    WireError::Protocol(format!("capture transport: {}", error.without_url()))
+fn transport_error(error: reqwest::Error) -> UploadError {
+    UploadError::Transport {
+        timeout: error.is_timeout(),
+        connect: error.is_connect(),
+    }
 }
 
 #[cfg(test)]

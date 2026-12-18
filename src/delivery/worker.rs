@@ -389,13 +389,57 @@ fn persist(outbox: &std::path::Path, name: &str, bytes: &[u8]) -> WorkerResult<(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let pending = outbox.join(format!("{name}.pending"));
+    // A crash may leave an incomplete staging file. Never resume it or
+    // replace a completed receipt, even when two recovery workers race.
+    let mut salt = [0; 16];
+    getrandom::fill(&mut salt).map_err(|_| "entropy unavailable")?;
+    let pending = outbox.join(format!("{name}.{}.pending", u128::from_ne_bytes(salt)));
+    let target = outbox.join(name);
     let mut file = options.open(&pending)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    std::fs::rename(pending, outbox.join(name))?;
+    let published = written.and_then(|()| std::fs::hard_link(&pending, &target));
+    let cleanup = std::fs::remove_file(&pending);
+    match published {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let metadata = target.symlink_metadata()?;
+            if !metadata.is_file()
+                || metadata.len() != bytes.len() as u64
+                || std::fs::read(&target)? != bytes
+            {
+                return Err("conflicting outbox entry".into());
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
+    cleanup?;
     #[cfg(unix)]
     std::fs::File::open(outbox)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::persist;
+    use std::fs;
+
+    #[test]
+    fn interrupted_stage_cannot_block_or_replace_a_completed_intent() {
+        let mut salt = [0; 16];
+        getrandom::fill(&mut salt).unwrap();
+        let dir = std::env::temp_dir().join(format!("cadra-test-{}", u128::from_ne_bytes(salt)));
+        fs::create_dir(&dir).unwrap();
+        let stale = dir.join("test.intent.pending");
+        fs::write(&stale, b"partial").unwrap();
+        persist(&dir, "test.intent", b"complete").unwrap();
+        persist(&dir, "test.intent", b"complete").unwrap();
+        assert!(persist(&dir, "test.intent", b"conflict").is_err());
+        let target = dir.join("test.intent");
+        assert_eq!(fs::read(&target).unwrap(), b"complete");
+        assert_eq!(fs::read(&stale).unwrap(), b"partial");
+        fs::remove_file(target).unwrap();
+        fs::remove_file(stale).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 }

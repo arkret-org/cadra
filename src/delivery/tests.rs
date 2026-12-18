@@ -90,7 +90,13 @@ async fn signed_ciphertext_reaches_tls_peer_and_rejection_stays_a_failure() {
             chrono::Utc::now().timestamp(),
         )
         .unwrap();
-        tls.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        let problem = serde_json::to_string(&arkret_wire::Problem::new(
+            "capability_denied",
+            403,
+            "private context",
+        ))
+        .unwrap();
+        tls.write_all(format!("HTTP/1.1 403 Forbidden\r\nContent-Type: application/problem+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{problem}",problem.len()).as_bytes())
             .await
             .unwrap();
         body.to_vec()
@@ -133,7 +139,11 @@ async fn signed_ciphertext_reaches_tls_peer_and_rejection_stays_a_failure() {
             &key,
         )
         .await;
-    assert!(result.unwrap_err().to_string().contains("403"));
+    let error = result.unwrap_err();
+    assert!(!error.to_string().contains("private context"));
+    assert!(
+        matches!(error, UploadError::Rejected {status:403,problem_type:Some(t)} if t.ends_with("capability_denied"))
+    );
     assert_eq!(
         peer.await.unwrap(),
         upload.multipart().unwrap().parts().concat()
@@ -520,4 +530,23 @@ async fn segment_peer(
         .await
         .unwrap_err();
     assert!(err.to_string().contains("403"));
+}
+
+#[test]
+fn reject_untrusted_or_inconsistent_problem_codes() {
+    let problem = serde_json::to_vec(&arkret_wire::Problem::new(
+        "capability_denied",
+        403,
+        "private",
+    ))
+    .unwrap();
+    for bytes in [problem.as_slice(), b"not json", &[]] {
+        assert!(matches!(
+            rejection(409, bytes),
+            UploadError::Rejected {
+                status: 409,
+                problem_type: None
+            }
+        ));
+    }
 }
