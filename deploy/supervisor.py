@@ -1,0 +1,151 @@
+"""Cadra job owner. One private controller pipe, one job directory, one service identity."""
+import ctypes
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import threading
+
+
+def require(ok):
+    if not ok:
+        raise RuntimeError("job refused")
+
+
+def protect(data, decrypt=False):
+    # User-bound Windows DPAPI. Do not allow interactive prompts or machine scope.
+    class Blob(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_uint32), ("data", ctypes.c_void_p)]
+    buf = ctypes.create_string_buffer(data)
+    src = Blob(len(data), ctypes.addressof(buf))
+    out = Blob()
+    op = ctypes.windll.crypt32.CryptUnprotectData if decrypt else ctypes.windll.crypt32.CryptProtectData
+    require(op(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(out)))
+    try:
+        return ctypes.string_at(out.data, out.size)
+    finally:
+        ctypes.memset(out.data, 0, out.size)
+        ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(out.data))
+
+
+def persist(path, data):
+    temp = path.with_name(secrets.token_hex(16) + ".pending")
+    with temp.open("xb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    # Publish only a complete file, never replace a service credential or an intent.
+    os.link(temp, path)
+    temp.unlink()
+    if os.name != "nt":
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def credential():
+    if os.name == "nt":
+        path = Path(os.environ["CADRA_PROTECTED_KEY"])
+        require(path.is_absolute() and path.is_file() and not path.is_symlink())
+        key = protect(path.read_bytes(), True)
+    else:
+        path = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "cadra.seed"
+        require(path.is_absolute() and path.is_file() and not path.is_symlink()
+                and not path.stat().st_mode & 0o077)
+        key = path.read_bytes()
+    require(len(key) == 32)
+    return key
+
+
+def run():
+    os.umask(0o077)
+    if sys.argv[1:] == ["--provision"]:
+        path = Path(os.environ["CADRA_PROTECTED_KEY"])
+        require(os.name == "nt" and path.is_absolute())
+        persist(path, protect(secrets.token_bytes(32)))
+        return
+    require(len(sys.argv) == 1)
+    job = Path(os.environ["CADRA_JOB"])
+    require(job.is_absolute() and job.is_dir() and not job.is_symlink())
+    if os.name != "nt":
+        require(not job.stat().st_mode & 0o077 and job.stat().st_uid == os.getuid())
+    lock = (job / "owner.lock").open("a+b")
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.setmode(0, os.O_BINARY)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    outbox = job / "outbox"
+    outbox.mkdir(mode=0o700, exist_ok=True)
+    require(not outbox.is_symlink() and outbox.is_dir())
+    worker = Path(__file__).resolve().with_name("cadra.exe" if os.name == "nt" else "cadra")
+    env = {k: os.environ[k] for k in (
+        "CADRA_STATION", "CADRA_DESTINATION", "CADRA_DOMAIN", "CADRA_DID",
+        "CADRA_FOCUS", "CADRA_TRUST_ROOT")}
+    if os.name == "nt":
+        env["SystemRoot"] = os.environ["SystemRoot"]
+    env["CADRA_OUTBOX"] = str(outbox)
+    ledger = job / "intent"
+    def digest(value):
+        require(len(value) == 64 and all(c in "0123456789abcdef" for c in value))
+        return value
+    if ledger.exists():
+        intent = digest(ledger.read_text("ascii"))
+        signed = outbox / (intent + ".signed")
+        if signed.exists():
+            # Do not load a key to return a previously signed original.
+            handle = digest(signed.read_text("ascii"))
+            subprocess.run([worker, handle], env=env, stdin=subprocess.DEVNULL, check=True)
+            return
+        env["CADRA_RESUME_INTENT"] = intent
+    elif any(outbox.iterdir()):
+        raise RuntimeError("interrupted before durable handoff")
+    else:
+        intent = None
+    env.update(CADRA_KEY_PIPE="1", CADRA_DURABLE_HANDOFF="1")
+    with subprocess.Popen([worker], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          bufsize=0) as child:
+        def send(data):
+            view = memoryview(data)
+            while view:
+                n = child.stdin.write(view)
+                require(n)
+                child.stdin.flush()
+                view = view[n:]
+        def relay():
+            try:
+                while data := os.read(0, 65536):
+                    send(data)
+            except OSError:
+                pass
+            finally:
+                child.stdin.close()
+        try:
+            send(credential())
+            threading.Thread(target=relay, daemon=True).start()
+            for line in child.stdout:
+                if line.startswith(b"CADRA_INTENT="):
+                    current = digest(line.split(b"=", 1)[1].strip().decode("ascii"))
+                    if intent is None:
+                        persist(ledger, current.encode("ascii"))
+                        intent = current
+                    require(intent == current)
+                    send(b"durable\n")
+                sys.stdout.buffer.write(line)
+                sys.stdout.buffer.flush()
+            require(child.wait(timeout=5) == 0)
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
+if __name__ == "__main__":
+    try:
+        run()
+    except Exception:
+        sys.exit("Cadra supervisor refused the job")

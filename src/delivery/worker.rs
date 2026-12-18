@@ -318,6 +318,11 @@ pub async fn run() -> WorkerResult<()> {
         }
         println!("CADRA_INTENT={digest}");
         std::io::stdout().flush()?;
+        if std::env::var_os("CADRA_DURABLE_HANDOFF").is_some()
+            && read_control(&mut input)?.trim() != "durable"
+        {
+            return Err("missing durable job handoff".into());
+        }
         Some((digest, lock))
     } else {
         None
