@@ -1,0 +1,31 @@
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Speech
+$format = [System.Speech.AudioFormat.SpeechAudioFormatInfo]::new(48000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
+$buffer = [IO.MemoryStream]::new()
+# Receive at most 30 seconds of selected mono PCM through the supervisor pipe.
+$inputStream = [Console]::OpenStandardInput()
+$chunk = [byte[]]::new(8192)
+while (($count = $inputStream.Read($chunk, 0, $chunk.Length)) -gt 0) {
+    if ($buffer.Length + $count -gt 2880000) { throw 'PCM limit exceeded' }
+    $buffer.Write($chunk, 0, $count)
+}
+if ($buffer.Length -eq 0 -or $buffer.Length % 2) { throw 'Invalid PCM' }
+$buffer.Position = 0
+$engine = [System.Speech.Recognition.SpeechRecognitionEngine]::new([cultureinfo]'en-US')
+try {
+    $engine.LoadGrammar([System.Speech.Recognition.DictationGrammar]::new())
+    $engine.SetInputToAudioStream($buffer, $format)
+    $lines = while ($engine.AudioState -ne [System.Speech.Recognition.AudioState]::Stopped -or $buffer.Position -eq 0) {
+        $result = $engine.Recognize()
+        if (!$result) { break }
+        $result.Text
+        if ($buffer.Position -eq $buffer.Length) { break }
+    }
+    $text = ($lines -join ' ').Trim()
+    if (!$text) { throw 'No speech recognized' }
+    $bytes = [Text.Encoding]::UTF8.GetBytes($text)
+    [Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length)
+} finally {
+    $engine.Dispose()
+    $buffer.Dispose()
+}

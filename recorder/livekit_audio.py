@@ -105,7 +105,11 @@ async def record(lease, reader):
                 for publication in participant.track_publications.values():
                     published(publication, participant)
             track = await selected
-            stream = rtc.AudioStream(track, sample_rate=48000, num_channels=1, capacity=2)
+            # Bound the number of synchronous lease round trips on longer
+            # tracks. Each frame still needs authorization before buffering.
+            stream = rtc.AudioStream(track, sample_rate=48000, num_channels=1,
+                                     capacity=40 if lease["samples"] >= 48000 else 2,
+                                     frame_size_ms=100 if lease["samples"] >= 48000 else 10)
             try:
                 async for packet in stream:
                     await check(len(audio) // 2)

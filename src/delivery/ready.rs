@@ -5,7 +5,7 @@ use arkret_canonical::Timestamp;
 use arkret_models_collaboration::{
     events_payloads::call::{
         CallRecordingArtifact, CallRecordingMetadata, CallRecordingState, CallRecordingTransition,
-        CallStatePayload,
+        CallStatePayload, CallTranscriptMetadata, CallTranscriptState, CallTranscriptTransition,
     },
     objects::{blob::BlobUploadResponseBody, capture_blob::CaptureBlobArtifact},
 };
@@ -58,12 +58,28 @@ impl UploadedCapture {
         key: &SigningKey,
         recheck: impl FnOnce(&CallRecordingArtifact, &StreamCommit, &StreamCommit) -> Result<()>,
     ) -> Result<AuthoredEvent> {
+        self.sign_capture_ready(start, stop, key, |artifact, start, stop| match artifact {
+            CaptureBlobArtifact::Recording(a) => recheck(a, start, stop),
+            _ => Err(WireError::Protocol("expected recording upload".into())),
+        })
+    }
+
+    /// Recheck the exact variant that the Station acknowledged, without
+    /// allowing a recording receipt to authorize a transcript or vice versa.
+    pub fn sign_capture_ready(
+        self,
+        start: &StreamCommit,
+        stop: &StreamCommit,
+        key: &SigningKey,
+        recheck: impl FnOnce(&CaptureBlobArtifact, &StreamCommit, &StreamCommit) -> Result<()>,
+    ) -> Result<AuthoredEvent> {
         self.artifact.validate_service(&self.source)?;
-        let CaptureBlobArtifact::Recording(a) = self.artifact else {
-            return Err(WireError::Protocol("expected recording upload".into()));
+        let (id, scope) = match &self.artifact {
+            CaptureBlobArtifact::Recording(a) => (&a.recording_start_event_id, &a.scope_ref),
+            CaptureBlobArtifact::Transcript(a) => (&a.transcript_start_event_id, &a.scope_ref),
         };
-        if start.event_ref != a.recording_start_event_id
-            || start.stream_ref.scope_ref() != a.scope_ref
+        if &start.event_ref != id
+            || &start.stream_ref.scope_ref() != scope
             || start.stream_ref != stop.stream_ref
             || start.stream_position >= stop.stream_position
             || start.committed_at > stop.committed_at
@@ -75,9 +91,9 @@ impl UploadedCapture {
                 "capture history or producer changed".into(),
             ));
         }
-        recheck(&a, start, stop)?;
+        recheck(&self.artifact, start, stop)?;
         sign(
-            *a,
+            self.artifact,
             start.commit_id.clone(),
             self.stopped_at,
             self.source,
@@ -89,7 +105,7 @@ impl UploadedCapture {
 }
 
 fn sign(
-    a: CallRecordingArtifact,
+    artifact: CaptureBlobArtifact,
     pending: StreamCommitId,
     stopped_at: Timestamp,
     source: DidCoreId,
@@ -98,36 +114,67 @@ fn sign(
     now: Timestamp,
 ) -> Result<AuthoredEvent> {
     let now = arkret_canonical::normalize_timestamp_canonical(now);
+    let (scope_ref, call_id, created, retention) = match &artifact {
+        CaptureBlobArtifact::Recording(a) => (
+            a.scope_ref.clone(),
+            a.call_id.clone(),
+            a.created_at,
+            &a.retention,
+        ),
+        CaptureBlobArtifact::Transcript(a) => (
+            a.scope_ref.clone(),
+            a.call_id.clone(),
+            a.created_at,
+            &a.retention,
+        ),
+    };
     if !(stopped_at..stopped_at + jiff::SignedDuration::from_secs(120)).contains(&now)
-        || a.created_at > now
-        || a.retention
+        || created > now
+        || retention
             .retention_expires_at
             .is_some_and(|expiry| expiry <= now)
     {
         return Err(WireError::Protocol(
-            "recording publication window closed".into(),
+            "capture publication window closed".into(),
         ));
     }
-    let scope_ref = a.scope_ref.clone();
-    let payload = CallStatePayload {
-        call_id: a.call_id.clone(),
+    let mut payload = CallStatePayload {
+        call_id,
         state_transition: None,
         focus: None,
         transcript_transition: None,
         roster_delta: None,
         moderation_delta: None,
-        recording_transition: Some(CallRecordingTransition {
-            recording_id: a.recording_id.clone(),
-            from: CallRecordingState::Stopped,
-            to: CallRecordingState::Ready,
-            expected_commit_id: Some(pending),
-            timeout_basis: None,
-            capture_metadata: Some(CallRecordingMetadata {
-                artifact: Some(a),
-                ..Default::default()
-            }),
-        }),
+        recording_transition: None,
     };
+    match artifact {
+        CaptureBlobArtifact::Recording(a) => {
+            payload.recording_transition = Some(CallRecordingTransition {
+                recording_id: a.recording_id.clone(),
+                from: CallRecordingState::Stopped,
+                to: CallRecordingState::Ready,
+                expected_commit_id: Some(pending),
+                timeout_basis: None,
+                capture_metadata: Some(CallRecordingMetadata {
+                    artifact: Some(*a),
+                    ..Default::default()
+                }),
+            })
+        }
+        CaptureBlobArtifact::Transcript(a) => {
+            payload.transcript_transition = Some(CallTranscriptTransition {
+                recording_id: a.recording_id.clone(),
+                from: CallTranscriptState::Stopped,
+                to: CallTranscriptState::Ready,
+                expected_commit_id: Some(pending),
+                timeout_basis: None,
+                capture_metadata: Some(CallTranscriptMetadata {
+                    artifact: Some(*a),
+                    ..Default::default()
+                }),
+            })
+        }
+    }
     payload
         .validate()
         .map_err(|e| WireError::Protocol(e.to_string()))?;
@@ -175,7 +222,7 @@ fn original_recording_proof_binds_pending_revision_and_closes_at_deadline() {
     let at = artifact.created_at;
     let attempt = |ms| {
         sign(
-            artifact.clone(),
+            CaptureBlobArtifact::Recording(Box::new(artifact.clone())),
             pending.clone(),
             at,
             source.clone(),

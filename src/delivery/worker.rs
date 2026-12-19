@@ -3,8 +3,15 @@
 //! verifies original receipts, and holds the authorization fence through use.
 //! No listener, user credentials, Station configuration or plaintext spool.
 use super::*;
+use crate::CaptureBlobArtifact;
+use arkret_crypto::call_recording::{
+    RecordingStreamEncoder, TranscriptStreamEncoder, TranscriptStreamOutput,
+};
+enum Frozen {
+    Audio(crate::FrozenRecording),
+    Text(TranscriptStreamOutput, Vec<u8>),
+}
 use arkret_canonical::Timestamp;
-use arkret_crypto::call_recording::RecordingStreamEncoder;
 use arkret_models_collaboration::events_payloads::call::*;
 use arkret_signatures::http_signature::signing_key_from_seed;
 use arkret_wire::{CommittedEventFullView, EventKind, GrantId, StreamCommitId};
@@ -57,7 +64,8 @@ fn recover_ready(outbox: &std::path::Path, expected: &str) -> WorkerResult<()> {
     let suite = event.event_id.digest_suite_code().digest_suite();
     event.verify_event_id_matches_content_with_digest_suite(suite)?;
     event.verify_producer_proof_self_consistency(suite)?;
-    if event.kind != EventKind::CallState || event.payload["recording_transition"]["to"] != "ready"
+    if event.kind != EventKind::CallState || !matches!((event.payload.get("recording_transition"),event.payload.get("transcript_transition")),
+            (Some(t),None)|(None,Some(t)) if t["to"]=="ready")
     {
         return Err("not Ready".into());
     }
@@ -154,7 +162,7 @@ pub async fn run() -> WorkerResult<()> {
             serde_json::Value,
             CommittedEventFullView,
             CommittedEventFullView,
-            CallRecordingArtifact,
+            CaptureBlobArtifact,
             String,
         ) = serde_json::from_slice(&data)?;
         if saved != binding
@@ -172,7 +180,7 @@ pub async fn run() -> WorkerResult<()> {
     } else {
         let (start, context, deadline, length, duration_ms): (
             CommittedEventFullView,
-            CallRecordingEncryptionContext,
+            serde_json::Value,
             Timestamp,
             usize,
             u64,
@@ -180,18 +188,11 @@ pub async fn run() -> WorkerResult<()> {
         original(&start, EventKind::CallRecordingStart)?;
         let opening: CallRecordingStartPayload =
             serde_json::from_value(serde_json::json!(start.event.payload))?;
-        if opening.capture_kind != RecordingCaptureKind::Recording
-            || opening.mode != RecordingMode::AudioOnly
+        if opening.mode != RecordingMode::AudioOnly
             || opening.capture_producer
                 != (CaptureProducer::MediaService {
                     service_id: source.clone(),
                 })
-            || context.scope_ref != start.event.scope_ref
-            || context.call_id != opening.call_id
-            || context.recording_id != opening.recording_id
-            || context.recording_start_event_id != start.event.event_id
-            || !matches!(&context.origin, CaptureOrigin::MediaService{media_service_id,focus_id}
-            if media_service_id==&source && focus_id==&env("CADRA_FOCUS")?)
             || !(1..=1048576).contains(&length)
             || !(1..=30000).contains(&duration_ms)
             || deadline > start.commit.committed_at + jiff::SignedDuration::from_secs(30)
@@ -213,34 +214,92 @@ pub async fn run() -> WorkerResult<()> {
         input.read_exact(&mut *segment)?;
         let mut audio = Zeroizing::new(vec![0u8; length]);
         input.read_exact(&mut audio)?;
-        if !audio.starts_with(b"OggS") || arkret_canonical::Timestamp::now() >= deadline {
-            return Err("input refused".into());
+        if arkret_canonical::Timestamp::now() >= deadline {
+            return Err("capture expired".into());
         }
-        let encoder = RecordingStreamEncoder::fresh(
-            *segment,
-            context.clone(),
-            opening
-                .capture_metadata
-                .key_ref
-                .clone()
-                .ok_or("no MLS reference")?,
-            1024,
-            "audio/ogg".into(),
-            arkret_canonical::canonical::DigestSuite::Sha256,
-        )?;
-        drop(segment);
-        // The supervisor binds the single inherited pipe to the selected RTC track.
-        let lease = crate::track::TrackLease {
-            context: &context,
-            metadata: &opening.capture_metadata,
-            grant: &grant,
-            track: "supervised-pipe",
-            deadline,
+        let focus = env("CADRA_FOCUS")?;
+        let expected = CaptureOrigin::MediaService {
+            media_service_id: source.clone(),
+            focus_id: focus,
         };
-        let writer = crate::track::TrackWriter::new(encoder, 2097152.try_into()?, lease)?;
-        let writer = writer.push(Some(lease), "supervised-pipe", &audio)?;
-        drop(audio);
-        let frozen = writer.finish(Some(lease))?;
+        let frozen = match opening.capture_kind {
+            RecordingCaptureKind::Recording => {
+                let context: CallRecordingEncryptionContext = serde_json::from_value(context)?;
+                if !audio.starts_with(b"OggS")
+                    || context.scope_ref != start.event.scope_ref
+                    || context.call_id != opening.call_id
+                    || context.recording_id != opening.recording_id
+                    || context.recording_start_event_id != start.event.event_id
+                    || context.origin != expected
+                {
+                    return Err("invalid recording source".into());
+                }
+                let encoder = RecordingStreamEncoder::fresh(
+                    *segment,
+                    context.clone(),
+                    opening
+                        .capture_metadata
+                        .key_ref
+                        .clone()
+                        .ok_or("no MLS reference")?,
+                    1024,
+                    "audio/ogg".into(),
+                    arkret_canonical::canonical::DigestSuite::Sha256,
+                )?;
+                drop(segment);
+                // The supervisor binds the single inherited pipe to the selected RTC track.
+                let lease = crate::track::TrackLease {
+                    context: &context,
+                    metadata: &opening.capture_metadata,
+                    grant: &grant,
+                    track: "supervised-pipe",
+                    deadline,
+                };
+                let writer = crate::track::TrackWriter::new(encoder, 2097152.try_into()?, lease)?;
+                let writer = writer.push(Some(lease), "supervised-pipe", &audio)?;
+                drop(audio);
+                Frozen::Audio(writer.finish(Some(lease))?)
+            }
+            RecordingCaptureKind::Transcript => {
+                // Only the supervised pipe may supply the final UTF-8 text of the
+                // authorized track. Keep both the input and DEK off the spool.
+                let context: CallTranscriptEncryptionContext = serde_json::from_value(context)?;
+                if context.scope_ref != start.event.scope_ref
+                    || context.call_id != opening.call_id
+                    || context.recording_id != opening.recording_id
+                    || context.transcript_start_event_id != start.event.event_id
+                    || context.origin != expected
+                    || std::str::from_utf8(&audio)?.trim().is_empty()
+                    || audio.contains(&0)
+                {
+                    return Err("invalid transcript source".into());
+                }
+                let mut encoder = TranscriptStreamEncoder::fresh(
+                    *segment,
+                    context,
+                    opening
+                        .capture_metadata
+                        .key_ref
+                        .clone()
+                        .ok_or("missing transcript key reference")?,
+                    1024,
+                    "text/plain".into(),
+                    arkret_canonical::DigestSuite::Sha256,
+                )?;
+                encoder
+                    .encryption()
+                    .validate_start_binding(&start.event.event_id, &opening)?;
+                let mut bytes = Vec::new();
+                let limit = 2097152.try_into()?;
+                let mut append = |chunk: &[u8]| {
+                    crate::append_bounded(&mut bytes, limit, chunk)
+                };
+                encoder.push_to(&audio, &mut append)?;
+                drop(audio);
+                Frozen::Text(encoder.finish(append)?, bytes)
+            }
+        };
+
         if arkret_canonical::Timestamp::now() >= deadline {
             return Err("capture expired".into());
         }
@@ -257,35 +316,77 @@ pub async fn run() -> WorkerResult<()> {
             }
             tokio::time::sleep(delay).await;
         }
-        let output = frozen.descriptor();
-        let artifact = CallRecordingArtifact {
-            schema: CallRecordingArtifact::SCHEMA.into(),
-            scope_ref: start.event.scope_ref.clone(),
-            call_id: opening.call_id,
-            recording_id: opening.recording_id,
-            recording_start_event_id: start.event.event_id.clone(),
-            blob_ref: output.blob_ref().clone(),
-            size_bytes: output.size_bytes(),
-            duration_ms,
-            media_type: output.media_type().into(),
-            encryption: output.encryption().clone(),
-            retention_policy_id: None,
-            retention: opening.capture_metadata.retention,
-            produced_by: opening.capture_producer,
-            recording_initiator_capability_ref: Some(grant),
-            created_at: arkret_canonical::normalize_timestamp_canonical(
-                arkret_canonical::Timestamp::now(),
-            ),
-            deletion_audit: None,
-        };
+        let (artifact, bytes) = match frozen {
+            Frozen::Audio(frozen) => {
+                let output = frozen.descriptor();
+                let artifact = CallRecordingArtifact {
+                    schema: CallRecordingArtifact::SCHEMA.into(),
+                    scope_ref: start.event.scope_ref.clone(),
+                    call_id: opening.call_id,
+                    recording_id: opening.recording_id,
+                    recording_start_event_id: start.event.event_id.clone(),
+                    blob_ref: output.blob_ref().clone(),
+                    size_bytes: output.size_bytes(),
+                    duration_ms,
+                    media_type: output.media_type().into(),
+                    encryption: output.encryption().clone(),
+                    retention_policy_id: None,
+                    retention: opening.capture_metadata.retention,
+                    produced_by: opening.capture_producer,
+                    recording_initiator_capability_ref: Some(grant),
+                    created_at: arkret_canonical::normalize_timestamp_canonical(
+                        arkret_canonical::Timestamp::now(),
+                    ),
+                    deletion_audit: None,
+                };
 
-        frozen.prepare_upload(artifact.clone(), stop.commit.commit_id.clone(), &source)?;
-        (start, stop, artifact, frozen.ciphertext().to_vec())
+                frozen.prepare_upload(artifact.clone(), stop.commit.commit_id.clone(), &source)?;
+                (
+                    CaptureBlobArtifact::Recording(Box::new(artifact)),
+                    frozen.ciphertext().to_vec(),
+                )
+            }
+            Frozen::Text(output, bytes) => {
+                let artifact = CallTranscriptArtifact {
+                    schema: CallTranscriptArtifact::SCHEMA.into(),
+                    scope_ref: start.event.scope_ref.clone(),
+                    call_id: opening.call_id,
+                    recording_id: opening.recording_id,
+                    transcript_start_event_id: start.event.event_id.clone(),
+                    blob_ref: output.blob_ref().clone(),
+                    size_bytes: output.size_bytes(),
+                    media_type: output.media_type().into(),
+                    language: None,
+                    encryption: output.encryption().clone(),
+                    retention_policy_id: None,
+                    retention: opening.capture_metadata.retention,
+                    produced_by: opening.capture_producer,
+                    transcript_initiator_capability_ref: Some(grant),
+                    created_at: arkret_canonical::normalize_timestamp_canonical(
+                        arkret_canonical::Timestamp::now(),
+                    ),
+                    deletion_audit: None,
+                };
+                (CaptureBlobArtifact::Transcript(Box::new(artifact)), bytes)
+            }
+        };
+        (start, stop, artifact, bytes)
     };
     let opening: CallRecordingStartPayload =
         serde_json::from_value(serde_json::json!(start.event.payload))?;
 
     original(&stop, EventKind::CallState)?;
+    let (expected_stop, created_at) = match (&artifact, opening.capture_kind) {
+        (CaptureBlobArtifact::Recording(a), RecordingCaptureKind::Recording) => (
+            serde_json::json!({"call_id":opening.call_id,"recording_transition":{"recording_id":opening.recording_id,"from":"recording","to":"stopped"}}),
+            a.created_at,
+        ),
+        (CaptureBlobArtifact::Transcript(a), RecordingCaptureKind::Transcript) => (
+            serde_json::json!({"call_id":opening.call_id,"transcript_transition":{"recording_id":opening.recording_id,"from":"transcribing","to":"stopped"}}),
+            a.created_at,
+        ),
+        _ => return Err("capture purpose changed".into()),
+    };
     let now = arkret_canonical::Timestamp::now();
     if stop.commit.stream_ref != start.commit.stream_ref
         || stop.commit.previous_commit_ref.as_ref() != Some(&start.commit.commit_id)
@@ -293,15 +394,13 @@ pub async fn run() -> WorkerResult<()> {
         || !(stop.commit.committed_at
             ..stop.commit.committed_at + jiff::SignedDuration::from_secs(120))
             .contains(&now)
-        || serde_json::json!(stop.event.payload)
-            != serde_json::json!({"call_id":opening.call_id,"recording_transition":{"recording_id":opening.recording_id,"from":"recording","to":"stopped"}})
+        || serde_json::json!(stop.event.payload) != expected_stop
     {
         return Err("stop cut changed".into());
     }
-
-    let blob = artifact.blob_ref.clone();
+    let blob = artifact.commitment().0.clone();
     let upload = CaptureBlobUpload::new(
-        crate::CaptureBlobArtifact::Recording(Box::new(artifact.clone())),
+        artifact.clone(),
         stop.commit.commit_id.clone(),
         &ciphertext,
         &source,
@@ -339,16 +438,17 @@ pub async fn run() -> WorkerResult<()> {
         }
         (digest, lock)
     };
-    // Stop starts the finalization window. Only a frozen timestamp ahead
-    // of the local clock requires waiting, e.g. after clock rollback.
-    let gap = artifact.created_at - Timestamp::now();
+    // Only the accepted Stop is a lower bound on the Station clock. The
+    // worker clock can run ahead, especially on guest boot. Preserve the
+    // frozen artifact on retries and never extend its publication window.
+    let gap = created_at - stop.commit.committed_at.min(Timestamp::now());
     if gap > jiff::SignedDuration::ZERO {
         let delay = std::time::Duration::try_from(gap)?;
         if delay > std::time::Duration::from_secs(3) {
             return Err("artifact requires clock review".into());
         }
         eprintln!(
-            "Cadra frozen artifact ahead of local time by {} ms",
+            "Cadra frozen artifact ahead of the clock bound by {} ms",
             delay.as_millis()
         );
         tokio::time::sleep(delay).await;
@@ -395,8 +495,8 @@ pub async fn run() -> WorkerResult<()> {
         &key,
         stop.commit.committed_at,
     )
-    .sign_recording_ready(&start.commit, &stop.commit, &key, |artifact, _, _| {
-        if artifact.blob_ref != blob {
+    .sign_capture_ready(&start.commit, &stop.commit, &key, |artifact, _, _| {
+        if artifact.commitment().0 != &blob {
             return Err(WireError::Protocol("changed recording".into()));
         }
         Ok(())
