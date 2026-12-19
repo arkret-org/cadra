@@ -105,12 +105,10 @@ pub async fn run() -> WorkerResult<()> {
         .build()?;
     let mut seed = Zeroizing::new([0; 32]);
     let mut input = std::io::stdin().lock();
-    let provisioned = std::env::var("CADRA_KEY_PIPE").as_deref() == Ok("1");
-    if provisioned {
-        input.read_exact(&mut *seed)?;
-    } else {
-        getrandom::fill(&mut *seed).map_err(|_| "entropy unavailable")?;
+    if std::env::var("CADRA_KEY_PIPE").as_deref() != Ok("1") {
+        return Err("service signing key pipe required".into());
     }
+    input.read_exact(&mut *seed)?;
     let key = signing_key_from_seed(&seed);
     drop(seed);
     println!(
@@ -138,7 +136,7 @@ pub async fn run() -> WorkerResult<()> {
     ]);
     let resume = std::env::var("CADRA_RESUME_INTENT").ok();
     let (start, stop, artifact, ciphertext) = if let Some(handle) = &resume {
-        if !provisioned || handle.len() != 64 || !handle.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if handle.len() != 64 || !handle.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid intent".into());
         }
         let path = outbox.join(format!("{handle}.intent"));
@@ -308,7 +306,7 @@ pub async fn run() -> WorkerResult<()> {
         &ciphertext,
         &source,
     )?;
-    let intent = if provisioned {
+    let (intent, _lock) = {
         let digest = if let Some(handle) = resume {
             handle
         } else {
@@ -339,21 +337,18 @@ pub async fn run() -> WorkerResult<()> {
         {
             return Err("missing durable job handoff".into());
         }
-        Some((digest, lock))
-    } else {
-        None
+        (digest, lock)
     };
-    // The Station rejects future artifacts. Its clock was at least at Stop
-    // when we received that commit. Wait on monotonic time after freezing,
-    // including on a restart. Never rewrite an immutable retry timestamp.
-    let gap = artifact.created_at - stop.commit.committed_at;
+    // Stop starts the finalization window. Only a frozen timestamp ahead
+    // of the local clock requires waiting, e.g. after clock rollback.
+    let gap = artifact.created_at - Timestamp::now();
     if gap > jiff::SignedDuration::ZERO {
         let delay = std::time::Duration::try_from(gap)?;
         if delay > std::time::Duration::from_secs(3) {
             return Err("artifact requires clock review".into());
         }
         eprintln!(
-            "Cadra frozen artifact ahead of Stop by {} ms",
+            "Cadra frozen artifact ahead of local time by {} ms",
             delay.as_millis()
         );
         tokio::time::sleep(delay).await;
@@ -412,9 +407,7 @@ pub async fn run() -> WorkerResult<()> {
     }
     let handle = arkret_canonical::canonical::sha256_hex(&bytes);
     persist(&outbox, &format!("{handle}.json"), &bytes)?;
-    if let Some((intent, _lock)) = intent {
-        persist(&outbox, &format!("{intent}.signed"), handle.as_bytes())?;
-    }
+    persist(&outbox, &format!("{intent}.signed"), handle.as_bytes())?;
     println!("CADRA_HANDLE={handle}");
     println!("CADRA_READY={}", std::str::from_utf8(&bytes)?);
     std::io::stdout().flush()?;
