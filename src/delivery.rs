@@ -311,4 +311,6 @@ fn transport_error(error: reqwest::Error) -> UploadError {
 }
 
 #[cfg(test)]
+mod interop_peer;
+#[cfg(test)]
 mod tests;

@@ -3,11 +3,11 @@
 //! verifies original receipts, and holds the authorization fence through use.
 //! No listener, user credentials, Station configuration or plaintext spool.
 use super::*;
+use arkret_canonical::Timestamp;
 use arkret_crypto::call_recording::RecordingStreamEncoder;
 use arkret_models_collaboration::events_payloads::call::*;
 use arkret_signatures::http_signature::signing_key_from_seed;
 use arkret_wire::{CommittedEventFullView, EventKind, GrantId, StreamCommitId};
-use arkret_canonical::Timestamp;
 
 use std::io::{BufRead, Read, Write};
 use zeroize::Zeroizing;
@@ -36,6 +36,35 @@ fn original(row: &CommittedEventFullView, kind: EventKind) -> WorkerResult<()> {
     Ok(())
 }
 
+fn recover_ready(outbox: &std::path::Path, expected: &str) -> WorkerResult<()> {
+    // A supervisor keeps the acknowledged digest in its private job record.
+    // Recovery never receives signing material or releases new media.
+    if expected.len() != 64 || !expected.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("invalid recovery handle".into());
+    }
+    let path = outbox.join(format!("{expected}.json"));
+    if !path.symlink_metadata()?.is_file() {
+        return Err("invalid outbox entry".into());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(262145)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > 262144 || arkret_canonical::canonical::sha256_hex(&bytes) != expected {
+        return Err("wrong recovery handle".into());
+    }
+    let event: arkret_wire::Event = serde_json::from_slice(&bytes)?;
+    let suite = event.event_id.digest_suite_code().digest_suite();
+    event.verify_event_id_matches_content_with_digest_suite(suite)?;
+    event.verify_producer_proof_self_consistency(suite)?;
+    if event.kind != EventKind::CallState || event.payload["recording_transition"]["to"] != "ready"
+    {
+        return Err("not Ready".into());
+    }
+    println!("CADRA_READY={}", std::str::from_utf8(&bytes)?);
+    Ok(())
+}
+
 pub async fn run() -> WorkerResult<()> {
     let env = std::env::var;
     let outbox = std::path::PathBuf::from(env("CADRA_OUTBOX")?);
@@ -43,33 +72,7 @@ pub async fn run() -> WorkerResult<()> {
         return Err("private outbox required".into());
     }
     if let Some(expected) = std::env::args().nth(1) {
-        // A supervisor keeps the acknowledged digest in its private job record.
-        // Recovery never receives signing material or releases new media.
-        if expected.len() != 64 || !expected.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return Err("invalid recovery handle".into());
-        }
-        let path = outbox.join(format!("{expected}.json"));
-        if !path.symlink_metadata()?.is_file() {
-            return Err("invalid outbox entry".into());
-        }
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)?
-            .take(262145)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > 262144 || arkret_canonical::canonical::sha256_hex(&bytes) != expected {
-            return Err("wrong recovery handle".into());
-        }
-        let event: arkret_wire::Event = serde_json::from_slice(&bytes)?;
-        let suite = event.event_id.digest_suite_code().digest_suite();
-        event.verify_event_id_matches_content_with_digest_suite(suite)?;
-        event.verify_producer_proof_self_consistency(suite)?;
-        if event.kind != EventKind::CallState
-            || event.payload["recording_transition"]["to"] != "ready"
-        {
-            return Err("not Ready".into());
-        }
-        println!("CADRA_READY={}", std::str::from_utf8(&bytes)?);
-        return Ok(());
+        return recover_ready(&outbox, &expected);
     }
     let base = Url::parse(&env("CADRA_STATION")?)?;
     if base.scheme() != "https"
@@ -272,7 +275,9 @@ pub async fn run() -> WorkerResult<()> {
             retention: opening.capture_metadata.retention,
             produced_by: opening.capture_producer,
             recording_initiator_capability_ref: Some(grant),
-            created_at: arkret_canonical::normalize_timestamp_canonical(arkret_canonical::Timestamp::now()),
+            created_at: arkret_canonical::normalize_timestamp_canonical(
+                arkret_canonical::Timestamp::now(),
+            ),
             deletion_audit: None,
         };
 
@@ -287,7 +292,8 @@ pub async fn run() -> WorkerResult<()> {
     if stop.commit.stream_ref != start.commit.stream_ref
         || stop.commit.previous_commit_ref.as_ref() != Some(&start.commit.commit_id)
         || stop.commit.committed_at < start.commit.committed_at
-        || !(stop.commit.committed_at..stop.commit.committed_at + jiff::SignedDuration::from_secs(120))
+        || !(stop.commit.committed_at
+            ..stop.commit.committed_at + jiff::SignedDuration::from_secs(120))
             .contains(&now)
         || serde_json::json!(stop.event.payload)
             != serde_json::json!({"call_id":opening.call_id,"recording_transition":{"recording_id":opening.recording_id,"from":"recording","to":"stopped"}})
@@ -346,10 +352,15 @@ pub async fn run() -> WorkerResult<()> {
         if delay > std::time::Duration::from_secs(3) {
             return Err("artifact requires clock review".into());
         }
-        eprintln!("Cadra frozen artifact ahead of Stop by {} ms", delay.as_millis());
+        eprintln!(
+            "Cadra frozen artifact ahead of Stop by {} ms",
+            delay.as_millis()
+        );
         tokio::time::sleep(delay).await;
     }
-    if arkret_canonical::Timestamp::now() >= stop.commit.committed_at + jiff::SignedDuration::from_secs(120) {
+    if arkret_canonical::Timestamp::now()
+        >= stop.commit.committed_at + jiff::SignedDuration::from_secs(120)
+    {
         return Err("capture deadline elapsed".into());
     }
     let delivery = CaptureDelivery {
@@ -367,7 +378,8 @@ pub async fn run() -> WorkerResult<()> {
         let (head, retry): (StreamCommitId, bool) =
             serde_json::from_str(&read_control(&mut input)?)?;
         if head != stop.commit.commit_id
-            || arkret_canonical::Timestamp::now() >= stop.commit.committed_at + jiff::SignedDuration::from_secs(120)
+            || arkret_canonical::Timestamp::now()
+                >= stop.commit.committed_at + jiff::SignedDuration::from_secs(120)
         {
             return Err("authorization changed".into());
         }
