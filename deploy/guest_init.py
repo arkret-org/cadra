@@ -44,7 +44,8 @@ def main():
             raise RuntimeError("mount")
     fd = os.open("/dev/ttyS1", os.O_RDWR | os.O_NOCTTY)
     tty.setraw(fd)
-    for dst in (0, 1, 2):
+    # Keep stderr on ttyS0. Diagnostic writes must never split a control frame.
+    for dst in (0, 1):
         os.dup2(fd, dst)
     print("BOOT=" + Path("/proc/sys/kernel/random/boot_id").read_text().strip(), flush=True)
     with os.fdopen(os.dup(0), "rb", buffering=0) as control:

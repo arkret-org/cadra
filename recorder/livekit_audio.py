@@ -95,7 +95,11 @@ async def record(lease, reader):
     try:
         async with asyncio.timeout(remaining):
             await check(0)
-            await room.connect(lease["url"], lease["token"], options=rtc.RoomOptions(auto_subscribe=False))
+            try:
+                await room.connect(lease["url"], lease["token"], options=rtc.RoomOptions(auto_subscribe=False))
+            except rtc.ConnectError as error:
+                print("RTC_SUBSCRIBER_CONNECT", connect_reason(error), file=sys.stderr, flush=True)
+                raise
             require(room.name == lease["room"] and room.local_participant.identity == lease["participant"])
             for participant in room.remote_participants.values():
                 for publication in participant.track_publications.values():
@@ -119,6 +123,18 @@ async def record(lease, reader):
     finally:
         audio[:] = bytes(len(audio))
         await asyncio.wait_for(room.disconnect(), 3)
+
+
+def connect_reason(error):
+    # SDK 1.x provides a free-form native message. Never log its contents.
+    message = getattr(error, "message", "").lower()
+    for marker, category in (("internal server error", "server"), ("unauthorized", "authorization"),
+                             ("forbidden", "authorization"), ("refused", "refused"),
+                             ("reset", "reset"), ("timed out", "timeout"), ("timeout", "timeout"),
+                             ("ice failed", "ice"), ("signaling", "signaling")):
+        if marker in message:
+            return category
+    return "unknown"
 
 
 async def main():

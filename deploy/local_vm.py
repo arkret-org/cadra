@@ -1,5 +1,6 @@
 """Local WSL/KVM-only Cadra power-loss test. Each launch boots its own Linux kernel."""
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -64,7 +65,8 @@ def poweroff(root):
             require("return" in result)
 
 
-def boot(root, action, args):
+def boot(root, action, args, audit=False):
+    ready = None
     env = dict(zip(("CADRA_STATION", "CADRA_DESTINATION", "CADRA_DOMAIN", "CADRA_DID", "CADRA_FOCUS"),
                    args, strict=True))
     require(re.fullmatch(r"https://127\.0\.0\.1:\d{1,5}/?", args[0]))
@@ -81,6 +83,9 @@ def boot(root, action, args):
                "-nic", f"user,model=virtio-net-pci,restrict=on,guestfwd=tcp:10.0.2.100:{port}-cmd:/usr/bin/nc 127.0.0.1 {port}",
                "-append", "root=/dev/sda rw console=ttyS0 init=/init panic=1 loglevel=4",
                "-runas", "nobody"]
+    if audit:
+        command[command.index("-nic")+1] = "user,model=virtio-net-pci,restrict=on"
+        command.insert(1, "-snapshot")
     with subprocess.Popen(command, stdin=-1, stdout=-1) as vm:
         try:
             def relay():
@@ -102,6 +107,9 @@ def boot(root, action, args):
             for line in vm.stdout:
                 if line.startswith(b"EXIT="):
                     require(line.strip() == b"EXIT=0")
+                    if audit:
+                        require(ready)
+                        return ready, boot_id
                     return
                 if line.startswith(b"GUEST_ERROR="):
                     raise RuntimeError(line.decode().strip())
@@ -109,6 +117,16 @@ def boot(root, action, args):
                     sys.stderr.buffer.write(line)
                     sys.stderr.buffer.flush()
                     continue
+                if action == "restore":
+                    require(line.startswith(b"CADRA_READY=") and ready is None)
+                    ready = hashlib.sha256(line.rstrip(b"\r\n").split(b"=", 1)[1]).hexdigest()
+                    if audit:
+                        continue
+                    original = root / "original"
+                    if original.exists():
+                        require(original.read_text() == ready)
+                    else:
+                        original.write_text(ready)
                 sys.stdout.buffer.write(line)
                 sys.stdout.buffer.flush()
             raise SystemExit(1)
@@ -118,6 +136,46 @@ def boot(root, action, args):
                 vm.wait(timeout=10)
 
 
+def host_checkpoint(root, action, job, windows_boot):
+    # Only the root-owned WSL filesystem retains the private guest disk.
+    # Never export signed payloads or service credentials to the host logs.
+    require(re.fullmatch(r"[0-9]{18}", windows_boot))
+    archive = Path("/var/lib") / ("cadra-checkpoint-" + job)
+    require(not archive.is_symlink())
+    if action == "checkpoint":
+        require(not archive.exists() and (root / "pending").is_file())
+        require(len(list(root.glob("????????-????-????-????-????????????"))) >= 4)
+        archive.mkdir(mode=0o700)
+        for name in ("disk", "pending", "original"):
+            shutil.copyfile(root / name, archive / name)
+    require(archive.stat().st_uid == 0 and not archive.stat().st_mode & 0o077)
+    guard = (archive / "lock").open("a+b")
+    fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    record = archive / "checkpoint.json"
+    with (archive / "disk").open("rb") as disk:
+        digest = hashlib.file_digest(disk, "sha256").hexdigest()
+    if action != "checkpoint":
+        before = json.loads(record.read_bytes())
+        require(before["disk"] == digest)
+        if action == "resume-host":
+            require(int(windows_boot) > int(before["windows_boot"]))
+        elif action == "discard-host":
+            require((archive / "verified.json").is_file())
+            shutil.rmtree(archive)
+            return
+    args = ["https://127.0.0.1:443", "", "", "", ""]
+    ready, guest = boot(archive, "restore", args, audit=True)
+    require(ready == (archive / "original").read_text())
+    result = dict(windows_boot=windows_boot, disk=digest, ready=ready, guest=guest, job=job)
+    if action != "checkpoint":
+        require(before["ready"] == ready and before["guest"] != guest)
+    if action != "rehearse":
+        with (record if action == "checkpoint" else archive / "verified.json").open("w") as output:
+            json.dump(result, output)
+        os.sync()
+    print(json.dumps(result), flush=True)
+
+
 def main(action, job, *args):
     require(os.geteuid() == 0 and re.fullmatch("[a-f0-9]{20}", job))
     root = Path("/run") / ("cadra-vm-" + job)
@@ -125,7 +183,9 @@ def main(action, job, *args):
     if root.exists() and action != "crash":
         lock = (root / "owner").open("a+b")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    if action == "stage":
+    if action in ("checkpoint", "resume-host", "rehearse", "discard-host"):
+        host_checkpoint(root, action, job, *args)
+    elif action == "stage":
         stage(root, *args)
     elif action == "clear":
         if root.exists():
