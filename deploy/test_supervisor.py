@@ -5,16 +5,15 @@ import secrets
 import tempfile
 import unittest
 
-from supervisor import persist, protect, systemd_seed
+if __package__:
+    from .supervisor import persist, protect, systemd_seed
+else:
+    from supervisor import persist, protect, systemd_seed
 
 
 class RecoveryTests(unittest.TestCase):
     def test_immutable_handoff(self):
-        root = Path(__file__).resolve().parents[1] / "artifacts" / "2215"
-        if os.name == "posix":
-            root = Path("/dev/shm")
-        else:
-            root.mkdir(exist_ok=True, parents=True)
+        root = "/dev/shm" if os.name == "posix" else None
         with tempfile.TemporaryDirectory(dir=root) as d:
             target = Path(d) / "intent"
             persist(target, b"first")

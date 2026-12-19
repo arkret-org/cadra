@@ -15,7 +15,7 @@ arkret-models-collaboration = { git = "https://github.com/arkret-org/arkret-rust
 arkret-signatures = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "2ba59b2c4e8af75eff5ab2a0f7eb3da3cc2ac2d3" }
 arkret-wire = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "2ba59b2c4e8af75eff5ab2a0f7eb3da3cc2ac2d3" }
 ed25519-dalek = { version = "3", default-features = false }
-jiff = { version = "1.1.1", default-features = false, features = ["std", "serde", "js"] }
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde_json = "1"
 tokio = { version = "1", features = ["time", "rt", "macros"] }
