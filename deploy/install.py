@@ -20,8 +20,8 @@ def main():
     for item, name in [(worker, "cadra.exe" if os.name == "nt" else "cadra"),
                        (root / "supervisor.py", "supervisor.py"),
                        (root.parent / "recorder/livekit_audio.py", "livekit_audio.py"),
-                       (root.parent / "recorder/requirements-linux-x86_64-py312.txt",
-                        "requirements-linux-x86_64-py312.txt")]:
+                       (root.parent / "recorder/requirements-linux.txt",
+                        "requirements-linux.txt")]:
         target = dest / name
         shutil.copy2(item, target)
         with target.open("rb") as f:

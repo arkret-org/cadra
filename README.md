@@ -10,6 +10,12 @@ Cadra 不充当一般 SFU、附件存储或治理站。单段产物密钥不是�
 
 规范：[Arkret v1](https://github.com/arkret-org/arkret/tree/main/spec/v1)。工程归口：[2215](https://github.com/arkret-org/cowork/blob/main/tasks/impl-active/2026-12-13-2215-protocol-downstream-calls-and-media.md)。
 
+## 容器发布
+
+GitHub Actions 的 Docker Images 在 PR 上构建并检查 Linux amd64 和 arm64 镜像。合入 main 后发布到 `ghcr.io/arkret-org/cadra`，标签为 `edge`、`main`、`sha-<短提交号>`。发布 GitHub Release 后生成版本标签，最新稳定版维护 `latest`。手动运行可填写已发布的 `release_tag`。配置 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN` 后，Release 同步到 Docker Hub。首次发布后检查 GHCR 包对消费方的读取权限，正式部署使用清单摘要。
+
+镜像以 UID/GID 10002 运行单任务监督进程，不监听端口。控制端须提供私有 stdin/stdout、专用的 0700 可写 `CADRA_JOB` 目录、只读凭据目录 `CREDENTIALS_DIRECTORY` 下独占的 `cadra.seed` 和下文的站点参数。根文件系统可以只读。采集脚本位于 `/opt/cadra/livekit_audio.py`，由可信控制端另行隔离运行，不挂载签名凭据。没有任务配置时容器拒绝启动。不要把它配置成随站点常驻或自动重启的服务。
+
 ## 单段受控进程
 
 录制默认关闭。仅在可信监督进程能核验原件、保持当前授权并隔离管道时运行。监督进程将当前 Start、原服务、授权截点和限定音轨租约通过私有管道交给 `recorder/livekit_audio.py`（Linux x86_64、CPython 3.12、LiveKit RTC）。它关闭自动订阅，只选指定发布者和音轨。加入前、每次接收和交付前都要收到同序号许可。断管、换代、失权或过期即丢弃缓存。租约只允许订阅，最长 30 秒，服务端校验 JWT 签名。不得把 SFU 签发密钥交给录制进程。
@@ -33,11 +39,11 @@ Cadra 不充当一般 SFU、附件存储或治理站。单段产物密钥不是�
 
 ## LiveKit recorder runtime
 
-The pinned recorder environment is Linux x86_64 with CPython 3.12. Deploy the staged recorder and `requirements-linux-x86_64-py312.txt` together. Install into a dedicated recorder environment using the exact wheels and hashes:
+The pinned recorder environment is Linux x86_64 or arm64 with CPython 3.12. Deploy the staged recorder and `requirements-linux.txt` together. Install into a dedicated recorder environment using the exact wheels and hashes:
 
 ```sh
 python3.12 -m venv recorder-venv
-recorder-venv/bin/python -I -m pip --isolated install --require-hashes --only-binary=:all: --index-url https://pypi.org/simple -r requirements-linux-x86_64-py312.txt
+recorder-venv/bin/python -I -m pip --isolated install --require-hashes --only-binary=:all: --index-url https://pypi.org/simple -r requirements-linux.txt
 recorder-venv/bin/python -I -m pip --isolated check
 ```
 

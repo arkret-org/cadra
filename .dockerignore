@@ -1,0 +1,13 @@
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**
+!deploy/
+deploy/*
+!deploy/install.py
+!deploy/supervisor.py
+!recorder/
+recorder/*
+!recorder/livekit_audio.py
+!recorder/requirements-linux.txt
