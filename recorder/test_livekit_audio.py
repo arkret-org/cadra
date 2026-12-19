@@ -9,7 +9,10 @@ import types
 import unittest
 from unittest.mock import patch
 
-import livekit_audio
+if __package__:
+    from . import livekit_audio
+else:
+    import livekit_audio
 
 
 class ShutdownTests(unittest.IsolatedAsyncioTestCase):

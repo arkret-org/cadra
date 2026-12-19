@@ -12,7 +12,7 @@ Cadra 不充当一般 SFU、附件存储或治理站。单段产物密钥不是�
 
 ## 单段受控进程
 
-录制默认关闭。仅在可信监督进程能核验原件、保持当前授权并隔离管道时运行。监督进程将当前 Start、原服务、授权截点和限定音轨租约通过私有管道交给 `recorder/livekit_audio.py`（Linux、Python 3.11+、LiveKit RTC）。它关闭自动订阅，只选指定发布者和音轨。加入前、每次接收和交付前都要收到同序号许可。断管、换代、失权或过期即丢弃缓存。租约只允许订阅，最长 30 秒，服务端校验 JWT 签名。不得把 SFU 签发密钥交给录制进程。
+录制默认关闭。仅在可信监督进程能核验原件、保持当前授权并隔离管道时运行。监督进程将当前 Start、原服务、授权截点和限定音轨租约通过私有管道交给 `recorder/livekit_audio.py`（Linux x86_64、CPython 3.12、LiveKit RTC）。它关闭自动订阅，只选指定发布者和音轨。加入前、每次接收和交付前都要收到同序号许可。断管、换代、失权或过期即丢弃缓存。租约只允许订阅，最长 30 秒，服务端校验 JWT 签名。不得把 SFU 签发密钥交给录制进程。
 
 `cargo build --locked --bin cadra` 生成单次执行的封存和签名进程。部署提供本机 HTTPS 治理站地址 `CADRA_STATION`、专用 CA `CADRA_TRUST_ROOT`、`CADRA_DID`、`CADRA_DESTINATION`、同一受信域 `CADRA_DOMAIN`、`CADRA_FOCUS` 和专用私有绝对目录 `CADRA_OUTBOX`。该目录所在文件系统须支持硬链接。进程先同步临时文件，再以硬链接发布。已有同名文件仅在内容一致时可复用，内容冲突时停止交付。只接受已核验的同段连续 Start 和 Stop。启动后监督进程须先登记当次公钥，再通过私有管道交付已授权 Ogg、精确段密钥及必要的提交和复核结果。监督进程负责每次交付、重试和签署前的授权复核。限制一段 30 秒、1 MiB，未实现跨段或断线续录。
 
@@ -30,3 +30,15 @@ Cadra 不充当一般 SFU、附件存储或治理站。单段产物密钥不是�
 - 监督进程持有任务排他锁。只有冻结摘要已同步发布且响应 durable 后才允许发出上传。重启沿用同一任务目录和身份，监督进程自行定位摘要。控制端仍需重新确认公钥、当前 Stop、截止时间以及授权。已签任务可无密钥恢复原件。缺失、损坏或不一致的记录应停止任务并交由审计，不回退到重新采集。未形成完整摘要的中断不保证恢复。
 
 安装器不注册开机服务，不自动开放端口。接入方必须提供可信的控制进程及当前权限源。
+
+## LiveKit recorder runtime
+
+The pinned recorder environment is Linux x86_64 with CPython 3.12. Deploy the staged recorder and `requirements-linux-x86_64-py312.txt` together. Install into a dedicated recorder environment using the exact wheels and hashes:
+
+```sh
+python3.12 -m venv recorder-venv
+recorder-venv/bin/python -I -m pip --isolated install --require-hashes --only-binary=:all: --index-url https://pypi.org/simple -r requirements-linux-x86_64-py312.txt
+recorder-venv/bin/python -I -m pip --isolated check
+```
+
+Run the recorder with that interpreter. The pinned LiveKit version supports the native shutdown hook required before exporting audio. Changes to the lock require testing that cleanup behavior with the selected runtime, not just downloading the new wheels.
