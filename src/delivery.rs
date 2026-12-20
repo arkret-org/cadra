@@ -262,11 +262,19 @@ impl CaptureDelivery<'_> {
         for (name, value) in signed.request.headers {
             post = post.header(name, value);
         }
-        let mut response = post
-            .body(signed.body.parts().concat())
-            .send()
-            .await
-            .map_err(transport_error)?;
+        let mut spool = crate::Spool::default();
+        let parts = signed.body.parts();
+        let length = std::num::NonZeroUsize::new(parts.iter().map(|part| part.len()).sum())
+            .ok_or_else(|| WireError::Protocol("empty upload".into()))?;
+        for part in parts {
+            spool
+                .append(length, part)
+                .map_err(|e| WireError::Protocol(e.to_string()))?;
+        }
+        let body = spool
+            .freeze()
+            .map_err(|e| WireError::Protocol(e.to_string()))?;
+        let mut response = post.body(body).send().await.map_err(transport_error)?;
         let status = response.status();
         let media_type = response
             .headers()

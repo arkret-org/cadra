@@ -4,7 +4,7 @@ use arkret_crypto::call_recording::{
 };
 enum Frozen {
     Audio(crate::FrozenRecording),
-    Text(TranscriptStreamOutput, Vec<u8>),
+    Text(TranscriptStreamOutput, bytes::Bytes),
 }
 pub(super) async fn capture(
     input: &mut impl BufRead,
@@ -43,6 +43,15 @@ pub(super) async fn capture(
     {
         return Err("capture fence refused".into());
     }
+    // A controller can disappear during a blocking pipe read. End this
+    // single-purpose process at the lease boundary even without another frame.
+    let until = std::time::Duration::try_from(deadline - Timestamp::now())?;
+    let (sealed, watch) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if watch.recv_timeout(until).is_err() {
+            std::process::exit(1)
+        }
+    });
     let grant = GrantId::new(
         start
             .event
@@ -115,19 +124,12 @@ pub(super) async fn capture(
         RecordingCaptureKind::Transcript => {
             // Only the supervised pipe may supply the final UTF-8 text of the
             // authorized track. Keep both the input and DEK off the spool.
-            let mut audio = Zeroizing::new(vec![0u8; length]);
-            input.read_exact(&mut audio)?;
-            if Timestamp::now() >= deadline {
-                return Err("transcript expired".into());
-            }
             let context: CallTranscriptEncryptionContext = serde_json::from_value(context)?;
             if context.scope_ref != start.event.scope_ref
                 || context.call_id != opening.call_id
                 || context.recording_id != opening.recording_id
                 || context.transcript_start_event_id != start.event.event_id
                 || context.origin != expected
-                || std::str::from_utf8(&audio)?.trim().is_empty()
-                || audio.contains(&0)
             {
                 return Err("invalid transcript source".into());
             }
@@ -146,18 +148,45 @@ pub(super) async fn capture(
             encoder
                 .encryption()
                 .validate_start_binding(&start.event.event_id, &opening)?;
-            let mut bytes = Vec::new();
+            let mut bytes = crate::Spool::default();
             let limit = (length + ENCODING_BUDGET).try_into()?;
-            let mut append = |chunk: &[u8]| crate::append_bounded(&mut bytes, limit, chunk);
-            encoder.push_to(&audio, &mut append)?;
-            drop(audio);
-            Frozen::Text(encoder.finish(append)?, bytes)
+            let mut append = |chunk: &[u8]| bytes.append(limit, chunk);
+            let mut buffer = Zeroizing::new(vec![0; 65536]);
+            let (mut remaining, mut pending, mut nonempty) = (length, 0, false);
+            while remaining > 0 {
+                let n = remaining.min(buffer.len() - pending);
+                input.read_exact(&mut buffer[pending..pending + n])?;
+                remaining -= n;
+                let bytes = &buffer[..pending + n];
+                if Timestamp::now() >= deadline || bytes.contains(&0) {
+                    return Err("expired or invalid transcript".into());
+                }
+                let text = match std::str::from_utf8(bytes) {
+                    Ok(s) => s,
+                    Err(e) if remaining > 0 && e.error_len().is_none() => {
+                        std::str::from_utf8(&bytes[..e.valid_up_to()])?
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                nonempty |= !text.trim().is_empty();
+                encoder.push_to(text.as_bytes(), &mut append)?;
+                let consumed = text.len();
+                let total = pending + n;
+                buffer.copy_within(consumed..total, 0);
+                pending = total - consumed;
+            }
+            if !nonempty || pending != 0 {
+                return Err("empty transcript".into());
+            }
+            let output = encoder.finish(append)?;
+            Frozen::Text(output, bytes.freeze()?)
         }
     };
 
     if arkret_canonical::Timestamp::now() >= deadline {
         return Err("capture expired".into());
     }
+    sealed.send(())?;
     println!("CADRA_SEALED");
     std::io::stdout().flush()?;
     let stop: CommittedEventFullView = serde_json::from_str(&read_control(input)?)?;
@@ -198,7 +227,7 @@ pub(super) async fn capture(
             frozen.prepare_upload(artifact.clone(), stop.commit.commit_id.clone(), source)?;
             (
                 CaptureBlobArtifact::Recording(Box::new(artifact)),
-                frozen.ciphertext().to_vec(),
+                frozen.ciphertext,
             )
         }
         Frozen::Text(output, bytes) => {

@@ -22,7 +22,7 @@ GitHub Actions 的 Docker Images 在 PR 上构建并检查 Linux amd64 和 arm64
 
 `cargo build --locked --bin cadra` 生成单次执行的封存和签名进程。部署提供HTTPS 治理站地址 `CADRA_STATION`、带片段的完整签名方法 `CADRA_SIGNING_METHOD`、`CADRA_DESTINATION`、同一受信域 `CADRA_DOMAIN`、`CADRA_FOCUS` 和专用私有绝对目录 `CADRA_OUTBOX`。该目录所在文件系统须支持硬链接。公网部署通过 `CADRA_VERIFIED_ROUTE` 指定受信监督进程原子发布的本机只读文件绝对路径，内容为 JSON 数组 `[VerifiedServiceRoute, ServiceDescribe]`。监督进程负责验证和刷新，禁止直接采用网络输入。每次上传和重试复核有效期、目标、能力与出口限制。仅限同机回环部署可单独指定 `CADRA_TRUST_ROOT` 固定专用 CA。进程先同步临时文件，再以硬链接发布。已有同名文件仅在内容一致时可复用，内容冲突时停止交付。只接受已核验的同段连续 Start 和 Stop。启动后监督进程须先登记当次公钥，再通过私有管道交付已授权 Ogg、精确段密钥及必要的提交和复核结果。监督进程负责每次交付、重试和签署前的授权复核。监督进程须提供房间、发布者和实际轨道 ID。`CADRA_CAPTURE_MAX_MS` 最长 30 秒，`CADRA_CAPTURE_MAX_BYTES` 默认 1 MiB、上限 16 MiB，均不延长签发的租约。恢复时沿用原资源限制。未实现跨段或断线续录。
 
-监督进程保存签署后回传的摘要。用同一私有目录和该摘要作为单个参数重启可取回原 Ready。保留冻结意图和原签事件，不保存段密钥、签名密钥或明文。恢复不签发新事件，不授予转发和回放权。监督进程应在取得最终提交并完成审计后清理私有目录。每次新签发或签前恢复都要求独立 Cadra 监督进程设置 `CADRA_KEY_PIPE=1` 并在专用 stdin 最前注入该服务的 32 字节签名种子。按任务独占私有目录，在上传前同步写入密文、描述符、原件与路由绑定。监督进程应持久记录 `CADRA_INTENT` 摘要，串行执行同一任务。启用 CADRA_DURABLE_HANDOFF 时，控制端必须在持久化摘要后回复 durable 行，工作进程才继续上传。若在收到回执后、批准签名前崩溃，用相同身份和 `CADRA_RESUME_INTENT` 摘要启动，重新核对当前权限后在 WAITING 输入 Stop 提交号的 JSON 字符串，恢复同一上传并重新验证回执。若已签出，按 signed 索引取回原件。不得把种子放入环境、命令行或任务目录。部署缺少可信监督、媒体发证及授权交付时不得启动。
+监督进程保存签署后回传的摘要。用同一私有目录和该摘要作为单个参数重启可取回原 Ready。保留冻结意图和原签事件，不保存段密钥、签名密钥或明文。恢复不签发新事件，不授予转发和回放权。监督进程应在取得最终提交并完成审计后清理私有目录。每次新签发或签前恢复都要求独立 Cadra 监督进程设置 `CADRA_KEY_PIPE=1` 并在专用 stdin 最前注入该服务的 32 字节签名种子。按任务独占私有目录，在上传前同步写入密文、描述符、原件与路由绑定。监督进程应持久记录 `CADRA_INTENT` 摘要，串行执行同一任务。设置 `CADRA_JOB` 时，工作进程在报告摘要前原子发布该目录中的 intent 记录，监督进程独立核对。若在收到回执后、批准签名前崩溃，用相同身份和 `CADRA_RESUME_INTENT` 摘要启动，重新核对当前权限后在 WAITING 输入 Stop 提交号的 JSON 字符串，恢复同一上传并重新验证回执。若已签出，按 signed 索引取回原件。不得把种子放入环境、命令行或任务目录。部署缺少可信监督、媒体发证及授权交付时不得启动。
 
 `tests/host` 目录下的 local_unit.py、local_vm.py、guest_init.py 和 windows_boot.py 仅供本地隔离测试，不用于生产部署。虚机使用 `/boot/vmlinuz-$(uname -r)`，使用自定义内核的测试宿主可将 `/etc/cotest/cadra-kernel` 链接到受信任的内核镜像。
 
@@ -50,3 +50,9 @@ recorder-venv/bin/python -I -m pip --isolated check
 ```
 
 Run the recorder with that interpreter. The pinned LiveKit version supports the native shutdown hook required before exporting audio. Changes to the lock require testing that cleanup behavior with the selected runtime, not just downloading the new wheels.
+
+## 采集与密文内存边界
+
+控制端必须等到 `CADRA_WAITING` 才能写入采集头、单段密钥和媒体。采集进程只继承输入管道和受限的生产者、焦点、资源配置，拿不到签名种子、上传路由或签名进程的输出句柄。它是受信任的同机组件，部署仍要用操作系统账户和访问控制保护服务目录。密钥或轨道授权撤销时控制端立即切断输入。租约到期时阻塞中的采集进程也会终止。
+
+每个作业绑定一个 Start、一个 Stop 和一个产物。录音和转写按顺序写入 SDK 的 STREAM 编码器，使用 64 KiB 输入缓冲。只把密文写入私有匿名临时文件。预留临时磁盘空间以容纳密文、封存记录和上传报文。SDK 对完整字节切片进行摘要校验，映射页由操作系统管理。恢复时逐块复制到独占临时文件并核对摘要，不直接映射可变的作业文件。每次上传从同一不可变产物开始，不跨授权拼接轨道或重用密钥。

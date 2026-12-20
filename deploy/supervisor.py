@@ -128,6 +128,12 @@ def run():
             env[name] = os.environ[name]
     if os.name == "nt":
         env["SystemRoot"] = os.environ["SystemRoot"]
+    scratch = job / "scratch"
+    scratch.mkdir(mode=0o700, exist_ok=True)
+    require(scratch.is_dir() and not scratch.is_symlink())
+    if os.name != "nt":
+        require(scratch.stat().st_uid == os.getuid() and not scratch.stat().st_mode & 0o077)
+    env.update(TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch))
     env["CADRA_OUTBOX"] = str(outbox)
     ledger = job / "intent"
     def digest(value):
@@ -143,10 +149,18 @@ def run():
             return
         env["CADRA_RESUME_INTENT"] = intent
     elif any(outbox.iterdir()):
-        raise RuntimeError("interrupted before durable handoff")
+        # Publication precedes the controller acknowledgement. Recover only
+        # the unique, completely linked intent. The worker verifies the digest,
+        # renewed Stop and complete service binding before it may upload.
+        entries = list(outbox.iterdir())
+        intents = [p for p in entries if p.suffix == ".intent"]
+        require(len(intents) == 1 and all(p.suffix in (".intent", ".pending") for p in entries))
+        require(not intents[0].is_symlink() and intents[0].is_file())
+        intent = digest(intents[0].stem)
+        env["CADRA_RESUME_INTENT"] = intent
     else:
         intent = None
-    env.update(CADRA_KEY_PIPE="1", CADRA_DURABLE_HANDOFF="1")
+    env.update(CADRA_KEY_PIPE="1", CADRA_JOB=str(job))
     with subprocess.Popen([worker], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           bufsize=0) as child:
         def send(data):
@@ -158,8 +172,13 @@ def run():
                 view = view[n:]
         def relay():
             try:
-                while data := os.read(0, 65536):
-                    send(data)
+                block = bytearray(65536)
+                with os.fdopen(os.dup(0), "rb", buffering=0) as source:
+                    while count := source.readinto(block):
+                        try:
+                            send(memoryview(block)[:count])
+                        finally:
+                            block[:count] = bytes(count)
             except OSError:
                 pass
             finally:
@@ -174,11 +193,9 @@ def run():
             for line in child.stdout:
                 if line.startswith(b"CADRA_INTENT="):
                     current = digest(line.split(b"=", 1)[1].strip().decode("ascii"))
-                    if intent is None:
-                        persist(ledger, current.encode("ascii"))
-                        intent = current
-                    require(intent == current)
-                    send(b"durable\n")
+                    require(intent is None or intent == current)
+                    require(not ledger.is_symlink() and digest(ledger.read_text("ascii")) == current)
+                    intent = current
                 sys.stdout.buffer.write(line)
                 sys.stdout.buffer.flush()
             require(child.wait(timeout=5) == 0)

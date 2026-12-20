@@ -6,6 +6,10 @@ rust-version = "1.99"
 publish = false
 
 [dependencies]
+bytes = "1"
+memmap2 = "0.9"
+tempfile = "3"
+sha2 = "0.11"
 arkret-canonical = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "c6c83af032abcbe83d13e7f30f54ee670779510d" }
 arkret-crypto = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "c6c83af032abcbe83d13e7f30f54ee670779510d", default-features = false, features = ["call-recording"] }
 arkret-egress-reqwest = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "c6c83af032abcbe83d13e7f30f54ee670779510d" }

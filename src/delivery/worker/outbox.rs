@@ -46,33 +46,33 @@ pub(super) fn restore(
     if !path.symlink_metadata()?.is_file() {
         return Err("invalid spool".into());
     }
-    let mut data = Vec::new();
-    std::fs::File::open(path)?
-        .take(MAX_INTENT as u64 + 1)
-        .read_to_end(&mut data)?;
-    if data.len() > MAX_INTENT || arkret_canonical::canonical::sha256_hex(&data) != handle {
+    let mut file = std::fs::File::open(path)?;
+    let size = usize::try_from(file.metadata()?.len())?;
+    if size > MAX_INTENT {
+        return Err("oversized intent".into());
+    }
+    let mut encoded = [0; 4];
+    file.read_exact(&mut encoded)?;
+    let len = u32::from_be_bytes(encoded) as usize;
+    if len > MAX_HEADER || size <= len + 4 || size - len - 4 > MAX_CIPHERTEXT {
+        return Err("invalid intent length".into());
+    }
+    let mut header = vec![0; len];
+    file.read_exact(&mut header)?;
+    let data = crate::Spool::read(&mut file, size - len - 4)?;
+    if digest(&[&encoded, &header, &data]) != handle || file.read(&mut [0; 1])? != 0 {
         return Err("intent changed".into());
     }
-
-    let len = u32::from_be_bytes(data.get(..4).ok_or("short intent")?.try_into()?) as usize;
-    if len > MAX_HEADER {
-        return Err("oversized intent metadata".into());
-    }
-    let header = data.get(4..4 + len).ok_or("truncated intent")?;
     let (saved, start, stop, artifact): (
         serde_json::Value,
         CommittedEventFullView,
         CommittedEventFullView,
         CaptureBlobArtifact,
-    ) = serde_json::from_slice(header)?;
+    ) = serde_json::from_slice(&header)?;
     if &saved != binding || serde_json::from_str::<StreamCommitId>(line)? != stop.commit.commit_id {
         return Err("job changed".into());
     }
     original(&start, EventKind::CallRecordingStart)?;
-    data.drain(..4 + len);
-    if data.is_empty() || data.len() > MAX_CIPHERTEXT {
-        return Err("invalid ciphertext length".into());
-    }
     Ok((start, stop, artifact, data))
 }
 
@@ -88,15 +88,32 @@ pub(super) fn store(
     if header.len() > MAX_HEADER || ciphertext.is_empty() || ciphertext.len() > MAX_CIPHERTEXT {
         return Err("oversized intent".into());
     }
-    let mut data = Vec::with_capacity(4 + header.len() + ciphertext.len());
-    data.extend_from_slice(&(header.len() as u32).to_be_bytes());
-    data.extend_from_slice(&header);
-    data.extend_from_slice(ciphertext);
-    let handle = arkret_canonical::canonical::sha256_hex(&data);
-    persist(outbox, &format!("{handle}.intent"), &data)?;
+    let encoded = (header.len() as u32).to_be_bytes();
+    let parts: &[&[u8]] = &[&encoded, &header, ciphertext];
+    let handle = digest(parts);
+    persist_parts(outbox, &format!("{handle}.intent"), parts)?;
     Ok(handle)
 }
+
+fn digest(parts: &[&[u8]]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for part in parts {
+        hash.update(part)
+    }
+    use std::fmt::Write as _;
+    let mut digest = String::with_capacity(64);
+    for byte in hash.finalize() {
+        write!(&mut digest, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    digest
+}
+
 pub(super) fn persist(outbox: &std::path::Path, name: &str, bytes: &[u8]) -> WorkerResult<()> {
+    persist_parts(outbox, name, &[bytes])
+}
+
+fn persist_parts(outbox: &std::path::Path, name: &str, parts: &[&[u8]]) -> WorkerResult<()> {
     let mut options = std::fs::OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -111,7 +128,10 @@ pub(super) fn persist(outbox: &std::path::Path, name: &str, bytes: &[u8]) -> Wor
     let pending = outbox.join(format!("{name}.{}.pending", u128::from_ne_bytes(salt)));
     let target = outbox.join(name);
     let mut file = options.open(&pending)?;
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    let written = parts
+        .iter()
+        .try_for_each(|part| file.write_all(part))
+        .and_then(|()| file.sync_all());
     drop(file);
     let published = written.and_then(|()| std::fs::hard_link(&pending, &target));
     let cleanup = std::fs::remove_file(&pending);
@@ -120,10 +140,19 @@ pub(super) fn persist(outbox: &std::path::Path, name: &str, bytes: &[u8]) -> Wor
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             let metadata = target.symlink_metadata()?;
             if !metadata.is_file()
-                || metadata.len() != bytes.len() as u64
-                || std::fs::read(&target)? != bytes
+                || metadata.len() != parts.iter().map(|p| p.len() as u64).sum::<u64>()
             {
                 return Err("conflicting outbox entry".into());
+            }
+            let mut existing = std::fs::File::open(&target)?;
+            let mut buf = [0; 65536];
+            for part in parts {
+                for chunk in part.chunks(buf.len()) {
+                    existing.read_exact(&mut buf[..chunk.len()])?;
+                    if &buf[..chunk.len()] != chunk {
+                        return Err("conflicting outbox entry".into());
+                    }
+                }
             }
         }
         Err(error) => return Err(error.into()),

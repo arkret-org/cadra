@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 type WorkerResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 mod capture;
+mod isolated;
 mod outbox;
 mod route;
 use outbox::{persist, recover_ready};
@@ -55,7 +56,7 @@ type SealedCapture = (
     CommittedEventFullView,
     CommittedEventFullView,
     CaptureBlobArtifact,
-    Vec<u8>,
+    bytes::Bytes,
 );
 fn read_control(input: &mut impl BufRead) -> WorkerResult<String> {
     let mut line = String::new();
@@ -80,6 +81,9 @@ fn original(row: &CommittedEventFullView, kind: EventKind) -> WorkerResult<()> {
 }
 
 pub async fn run() -> WorkerResult<()> {
+    if std::env::args().nth(1).as_deref() == Some("--seal-track") {
+        return isolated::seal().await;
+    }
     let env = std::env::var;
     let outbox = std::path::PathBuf::from(env("CADRA_OUTBOX")?);
     if !outbox.is_absolute() || !outbox.is_dir() {
@@ -117,7 +121,19 @@ pub async fn run() -> WorkerResult<()> {
     let domain = env("CADRA_DOMAIN")?;
     let route = route::UploadRoute::load(&base)?;
     let mut seed = Zeroizing::new([0; 32]);
-    let mut input = std::io::stdin().lock();
+    // Duplicate the raw pipe and cap read-ahead at one byte across the
+    // registration boundary. The sealer inherits the original handle.
+    #[cfg(unix)]
+    let pipe = {
+        use std::os::fd::AsFd;
+        std::io::stdin().as_fd().try_clone_to_owned()?
+    };
+    #[cfg(windows)]
+    let pipe = {
+        use std::os::windows::io::AsHandle;
+        std::io::stdin().as_handle().try_clone_to_owned()?
+    };
+    let mut input = std::io::BufReader::with_capacity(1, std::fs::File::from(pipe));
     if std::env::var("CADRA_KEY_PIPE").as_deref() != Ok("1") {
         return Err("service signing key pipe required".into());
     }
@@ -132,12 +148,6 @@ pub async fn run() -> WorkerResult<()> {
     if read_control(&mut input)?.trim() != "go" {
         return Err("not registered".into());
     }
-    println!("CADRA_WAITING");
-    std::io::stdout().flush()?;
-    let line = read_control(&mut input)?;
-    if line.trim() == "abort" {
-        return Ok(());
-    }
     let limits = Limits::load()?;
     let binding = serde_json::json!([
         limits.bytes,
@@ -151,14 +161,67 @@ pub async fn run() -> WorkerResult<()> {
     ]);
     let resume = std::env::var("CADRA_RESUME_INTENT").ok();
     let (start, stop, artifact, ciphertext) = if let Some(handle) = &resume {
+        println!("CADRA_WAITING");
+        std::io::stdout().flush()?;
+        let line = read_control(&mut input)?;
+        if line.trim() == "abort" {
+            return Ok(());
+        }
         outbox::restore(&outbox, handle, &binding, &line)?
     } else {
-        capture::capture(&mut input, &line, &source, limits).await?
+        // No speculative read of the next phase. Only the sealer may read the
+        // segment key and track. Controllers must wait for CADRA_WAITING.
+        let Some(sealed) = isolated::receive(&source, limits)? else {
+            return Ok(());
+        };
+        sealed
     };
+    original(&start, EventKind::CallRecordingStart)?;
     let opening: CallRecordingStartPayload =
         serde_json::from_value(serde_json::json!(start.event.payload))?;
 
     original(&stop, EventKind::CallState)?;
+    let grant = start
+        .event
+        .authorization_ref
+        .as_ref()
+        .ok_or("missing capture grant")?;
+    let expected_origin = CaptureOrigin::MediaService {
+        media_service_id: source.clone(),
+        focus_id: env("CADRA_FOCUS")?,
+    };
+    let (scope, origin, capability) = match &artifact {
+        CaptureBlobArtifact::Recording(a) => {
+            a.encryption
+                .validate_start_binding(&start.event.event_id, &opening)?;
+            if a.duration_ms == 0 || a.duration_ms > limits.duration_ms {
+                return Err("capture duration changed".into());
+            }
+            (
+                &a.scope_ref,
+                &a.encryption.context.origin,
+                &a.recording_initiator_capability_ref,
+            )
+        }
+        CaptureBlobArtifact::Transcript(a) => {
+            a.encryption
+                .validate_start_binding(&start.event.event_id, &opening)?;
+            (
+                &a.scope_ref,
+                &a.encryption.context.origin,
+                &a.transcript_initiator_capability_ref,
+            )
+        }
+    };
+    if scope != &start.event.scope_ref
+        || origin != &expected_origin
+        || capability.as_ref().map(|id| id.as_str()) != Some(grant.as_str())
+        || opening.mode != RecordingMode::AudioOnly
+        || stop.event.scope_ref != start.event.scope_ref
+        || ciphertext.len() > limits.bytes + ENCODING_BUDGET
+    {
+        return Err("capture authorization changed".into());
+    }
     let (expected_stop, created_at) = match (&artifact, opening.capture_kind) {
         (CaptureBlobArtifact::Recording(a), RecordingCaptureKind::Recording) => (
             serde_json::json!({"call_id":opening.call_id,"recording_transition":{"recording_id":opening.recording_id,"from":"recording","to":"stopped"}}),
@@ -203,13 +266,15 @@ pub async fn run() -> WorkerResult<()> {
         if outbox.join(format!("{digest}.signed")).try_exists()? {
             return Err("already signed".into());
         }
+        if let Some(job) = std::env::var_os("CADRA_JOB") {
+            let job = std::path::PathBuf::from(job);
+            if job.join("outbox") != outbox {
+                return Err("job outbox changed".into());
+            }
+            persist(&job, "intent", digest.as_bytes())?;
+        }
         println!("CADRA_INTENT={digest}");
         std::io::stdout().flush()?;
-        if std::env::var_os("CADRA_DURABLE_HANDOFF").is_some()
-            && read_control(&mut input)?.trim() != "durable"
-        {
-            return Err("missing durable job handoff".into());
-        }
         (digest, lock)
     };
     // Only the accepted Stop is a lower bound on the Station clock. The
