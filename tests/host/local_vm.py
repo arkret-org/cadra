@@ -16,6 +16,13 @@ import uuid
 from_here = Path(__file__).resolve().parent
 
 
+def kernel_image():
+    configured = Path("/etc/cotest/cadra-kernel")
+    if configured.is_file():
+        return configured.resolve(strict=True)
+    return (Path("/boot") / ("vmlinuz-" + os.uname().release)).resolve(strict=True)
+
+
 def require(value):
     if not value:
         raise RuntimeError("invalid VM boundary")
@@ -31,7 +38,7 @@ def stage(root, worker, ca):
     shutil.copytree(std, tree / "usr/lib" / python.name, ignore=shutil.ignore_patterns("__pycache__", "test"))
     for src, dst in [(python, "usr/bin/python3"), ("/usr/sbin/ip", "ip"), (worker, "cadra"),
                      (ca, "ca.pem"), (from_here / "guest_init.py", "guest_init.py"),
-                     (from_here / "supervisor.py", "supervisor.py")]:
+                     (from_here.parents[1] / "deploy/supervisor.py", "supervisor.py")]:
         shutil.copyfile(src, tree / dst)
         (tree / dst).chmod(0o755)
     # Inspect only the distro's trusted programs. Never run ldd on the test worker.
@@ -67,7 +74,7 @@ def poweroff(root):
 
 def boot(root, action, args, audit=False):
     ready = None
-    env = dict(zip(("CADRA_STATION", "CADRA_DESTINATION", "CADRA_DOMAIN", "CADRA_DID", "CADRA_FOCUS"),
+    env = dict(zip(("CADRA_STATION", "CADRA_DESTINATION", "CADRA_DOMAIN", "CADRA_SIGNING_METHOD", "CADRA_FOCUS"),
                    args, strict=True))
     require(re.fullmatch(r"https://127\.0\.0\.1:\d{1,5}/?", args[0]))
     port = urlsplit(args[0]).port
@@ -76,7 +83,7 @@ def boot(root, action, args, audit=False):
     (root / "qmp").unlink(missing_ok=True)
     command = ["qemu-system-x86_64", "-nodefaults", "-no-reboot", "-display", "none",
                "-accel", "kvm", "-cpu", "host", "-m", "512M", "-smp", "2",
-               "-kernel", "/mnt/c/Program Files/WSL/tools/kernel",
+               "-kernel", str(kernel_image()),
                "-drive", f"file={root}/disk,format=raw,if=ide,cache=writethrough",
                "-qmp", f"unix:{root}/qmp,server=on,wait=off",
                "-serial", f"file:{root}/kernel.log", "-serial", "stdio",

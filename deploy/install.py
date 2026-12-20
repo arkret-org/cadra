@@ -17,11 +17,12 @@ def main():
     if not dest.is_absolute() or not worker.is_file():
         parser.error("absolute destination and built worker required")
     dest.mkdir(mode=0o700, exist_ok=False)
-    for item, name in [(worker, "cadra.exe" if os.name == "nt" else "cadra"),
-                       (root / "supervisor.py", "supervisor.py"),
-                       (root.parent / "recorder/livekit_audio.py", "livekit_audio.py"),
-                       (root.parent / "recorder/requirements-linux.txt",
-                        "requirements-linux.txt")]:
+    components = [(worker, "cadra.exe" if os.name == "nt" else "cadra"),
+                  (root / "supervisor.py", "supervisor.py")]
+    if os.name != "nt":
+        components.extend((root.parent / "recorder" / name, name)
+                          for name in ("livekit_audio.py", "requirements-linux.txt"))
+    for item, name in components:
         target = dest / name
         shutil.copy2(item, target)
         with target.open("rb") as f:

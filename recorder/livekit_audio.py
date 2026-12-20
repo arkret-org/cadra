@@ -62,6 +62,13 @@ async def record(lease, reader):
     room = rtc.Room()
     selected = asyncio.get_running_loop().create_future()
     invalid = False
+    owner = asyncio.current_task()
+
+    def invalidate():
+        nonlocal invalid
+        if not invalid:
+            invalid = True
+            owner.cancel()
 
     def matches(publication, participant):
         return (participant.identity == lease["publisher"] and publication.sid == lease["track"]
@@ -74,22 +81,19 @@ async def record(lease, reader):
 
     @room.on("track_subscribed")
     def subscribed(track, publication, participant):
-        nonlocal invalid
         if selected.done() or not matches(publication, participant) or track.sid != lease["track"]:
-            invalid = True
+            invalidate()
             return
         selected.set_result(track)
 
     @room.on("track_unsubscribed")
     def lost(track, publication, participant):
-        nonlocal invalid
         if matches(publication, participant):
-            invalid = True
+            invalidate()
 
     @room.on("reconnecting")
     def reconnecting():
-        nonlocal invalid
-        invalid = True
+        invalidate()
 
     audio = bytearray()
     try:
@@ -108,7 +112,7 @@ async def record(lease, reader):
             # Bound the number of synchronous lease round trips on longer
             # tracks. Each frame still needs authorization before buffering.
             stream = rtc.AudioStream(track, sample_rate=48000, num_channels=1,
-                                     capacity=40 if lease["samples"] >= 48000 else 2,
+                                     capacity=2,
                                      frame_size_ms=100 if lease["samples"] >= 48000 else 10)
             try:
                 async for packet in stream:
@@ -126,6 +130,10 @@ async def record(lease, reader):
             return result, end
     finally:
         audio[:] = bytes(len(audio))
+        room.off("reconnecting", reconnecting)
+        room.off("track_unsubscribed", lost)
+        room.off("track_subscribed", subscribed)
+        room.off("track_published", published)
         await asyncio.wait_for(room.disconnect(), 3)
 
 
@@ -166,7 +174,7 @@ if __name__ == "__main__":
         os.dup2(sink.fileno(), 1)
     try:
         asyncio.run(main())
-    except Exception as error:
+    except (Exception, asyncio.CancelledError) as error:
         # Never emit the lease, token, endpoint or untrusted server detail.
         print("RTC_RECORDER_FAILURE", type(error).__name__, file=sys.stderr, flush=True)
         sys.exit(1)

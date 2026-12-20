@@ -143,11 +143,12 @@ async fn segment_peer(
     let mut input = std::io::stdin().lock();
     let mut line = String::new();
     input.read_line(&mut line).unwrap();
-    let (start, context, deadline, length): (
+    let (start, context, deadline, length, selection): (
         CommittedEventFullView,
         CallRecordingEncryptionContext,
         arkret_canonical::Timestamp,
         usize,
+        [String; 3],
     ) = serde_json::from_str(&line).unwrap();
     assert_eq!(start.commit.event_ref, start.event.event_id);
     assert_eq!(start.event.kind, EventKind::CallRecordingStart);
@@ -199,22 +200,23 @@ async fn segment_peer(
         *segment,
         context.clone(),
         opening.capture_metadata.key_ref.clone().unwrap(),
-        1024,
+        262144,
         "audio/ogg".into(),
         arkret_canonical::canonical::DigestSuite::Sha256,
     )
     .unwrap();
     drop(segment);
+    let track = serde_json::to_string(&selection).unwrap();
     let lease = crate::track::TrackLease {
         context: &context,
         metadata: &opening.capture_metadata,
         grant: &grant,
-        track: "supervised-pipe",
+        track: &track,
         deadline,
     };
     let writer =
         crate::track::TrackWriter::new(encoder, 131072.try_into().unwrap(), lease).unwrap();
-    let writer = writer.push(Some(lease), "supervised-pipe", &audio).unwrap();
+    let writer = writer.push(Some(lease), &track, &audio).unwrap();
     drop(audio);
     let frozen = writer.finish(Some(lease)).unwrap();
     assert!(arkret_canonical::Timestamp::now() < deadline);

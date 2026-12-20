@@ -42,7 +42,7 @@ def main():
         os.umask(0o077)
         (package / "seed").write_bytes(secrets.token_bytes(32))
         for src, name, mode in [(worker, "cadra", 0o755),
-                                (Path(__file__).with_name("supervisor.py"), "supervisor.py", 0o644),
+                                (Path(__file__).resolve().parents[2] / "deploy/supervisor.py", "supervisor.py", 0o644),
                                 (ca, "ca.pem", 0o644)]:
             shutil.copyfile(src, package / name)
             (package / name).chmod(mode)
@@ -76,7 +76,7 @@ def main():
             link.unlink()
         shutil.rmtree(package)
         return
-    keys = ["CADRA_STATION", "CADRA_DESTINATION", "CADRA_DOMAIN", "CADRA_DID", "CADRA_FOCUS"]
+    keys = ["CADRA_STATION", "CADRA_DESTINATION", "CADRA_DOMAIN", "CADRA_SIGNING_METHOD", "CADRA_FOCUS"]
     env = dict(zip(keys, options.args, strict=True))
     require(re.fullmatch(r"https://127\.0\.0\.1:[0-9]{1,5}/?", env["CADRA_STATION"]))
     env.update(CADRA_JOB=str(state), CADRA_TRUST_ROOT=str(package / "ca.pem"))
@@ -96,7 +96,7 @@ def main():
     check = """import os,sys
 assert os.geteuid() != 0 and os.geteuid() == os.stat(os.environ['CADRA_JOB']).st_uid
 assert not os.access(sys.argv[1] + '/seed', os.R_OK)
-assert not os.access('/mnt/d', os.R_OK)
+assert not any(os.access(root, os.R_OK) for root in ('/mnt', '/media'))
 if sys.argv[2] == 'start':
     print('CADRA_SERVICE_UID=' + str(os.geteuid()), flush=True)
 os.execv('/usr/bin/python3', ['python3','-I','-B',sys.argv[1] + '/supervisor.py'])
