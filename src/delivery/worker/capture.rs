@@ -10,10 +10,26 @@ pub(super) async fn capture(
     input: &mut impl BufRead,
     line: &str,
     source: &DidCoreId,
+    recipient_key_id: &DidUrl,
+    hpke_private: &[u8; 32],
+    dedup_dir: Option<&std::path::Path>,
     limits: Limits,
 ) -> WorkerResult<SealedCapture> {
-    let (start, context, deadline, length, duration_ms, selection): (
+    let (
+        start,
+        policy,
+        mls_state,
+        sender_public_key_multibase,
+        context,
+        deadline,
+        length,
+        duration_ms,
+        selection,
+    ): (
         CommittedEventFullView,
+        CommittedEventFullView,
+        CommittedEventFullView,
+        String,
         serde_json::Value,
         Timestamp,
         usize,
@@ -43,6 +59,15 @@ pub(super) async fn capture(
     {
         return Err("capture fence refused".into());
     }
+    let focus = std::env::var("CADRA_FOCUS")?;
+    let dek_binding = crate::handoff::reconstruct_verified_dek_binding(
+        source,
+        recipient_key_id,
+        &focus,
+        &start,
+        &policy,
+        &mls_state,
+    )?;
     // A controller can disappear during a blocking pipe read. End this
     // single-purpose process at the lease boundary even without another frame.
     let until = std::time::Duration::try_from(deadline - Timestamp::now())?;
@@ -61,12 +86,21 @@ pub(super) async fn capture(
             .as_str()
             .to_owned(),
     )?;
-    let mut segment = Zeroizing::new([0u8; 32]);
-    input.read_exact(&mut *segment)?;
+    let handoff: crate::handoff::SignedCaptureDekHandoff =
+        serde_json::from_str(&read_control(input)?)?;
+    let mut dedup = crate::handoff::CaptureHandoffDeduplicator::with_directory(dedup_dir)?;
+    let segment = handoff.verify_and_open(
+        &dek_binding,
+        &sender_public_key_multibase,
+        hpke_private,
+        start.commit.committed_at,
+        deadline,
+        arkret_canonical::Timestamp::now(),
+        &mut dedup,
+    )?;
     if arkret_canonical::Timestamp::now() >= deadline {
         return Err("capture expired".into());
     }
-    let focus = std::env::var("CADRA_FOCUS")?;
     let expected = CaptureOrigin::MediaService {
         media_service_id: source.clone(),
         focus_id: focus,

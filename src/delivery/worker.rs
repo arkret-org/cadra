@@ -139,7 +139,15 @@ pub async fn run() -> WorkerResult<()> {
     }
     input.read_exact(&mut *seed)?;
     let key = signing_key_from_seed(&seed);
+    let hpke_private = crate::handoff::derive_key_agreement_private_key(&seed)?;
     drop(seed);
+    let key_agreement_method = crate::handoff::resolve_key_agreement_method(
+        &method,
+        std::env::var("CADRA_KEY_AGREEMENT_METHOD").ok().as_deref(),
+    )?;
+    let hpke_public = arkret_crypto::hpke::x25519_public_key(&*hpke_private)?;
+    let hpke_multibase = crate::handoff::encode_x25519_multikey_multibase(&hpke_public);
+    println!("CADRA_KEY_AGREEMENT={hpke_multibase}");
     println!(
         "CADRA_PUBLIC={}",
         arkret_canonical::ed25519_pubkey_to_did_key_multibase(key.verifying_key().as_bytes())
@@ -153,14 +161,24 @@ pub async fn run() -> WorkerResult<()> {
         limits.bytes,
         limits.duration_ms,
         method,
+        key_agreement_method,
         endpoint.as_str(),
         destination,
         domain,
         env("CADRA_FOCUS")?,
+        hpke_multibase,
         arkret_canonical::ed25519_pubkey_to_did_key_multibase(key.verifying_key().as_bytes())
     ]);
+    let dedup_dir = if let Some(job) = std::env::var_os("CADRA_JOB") {
+        let dir = std::path::PathBuf::from(job).join("dedup");
+        std::fs::create_dir_all(&dir)?;
+        Some(dir)
+    } else {
+        None
+    };
     let resume = std::env::var("CADRA_RESUME_INTENT").ok();
     let (start, stop, artifact, ciphertext) = if let Some(handle) = &resume {
+        drop(hpke_private);
         println!("CADRA_WAITING");
         std::io::stdout().flush()?;
         let line = read_control(&mut input)?;
@@ -169,9 +187,17 @@ pub async fn run() -> WorkerResult<()> {
         }
         outbox::restore(&outbox, handle, &binding, &line)?
     } else {
-        // No speculative read of the next phase. Only the sealer may read the
-        // segment key and track. Controllers must wait for CADRA_WAITING.
-        let Some(sealed) = isolated::receive(&source, limits)? else {
+        // No speculative read of the next phase. Only the sealer receives the
+        // domain-separated HPKE recipient key, handoff envelope, and track.
+        let Some(sealed) = isolated::receive(
+            &mut input,
+            &source,
+            &key_agreement_method,
+            hpke_private,
+            dedup_dir.as_deref(),
+            limits,
+        )?
+        else {
             return Ok(());
         };
         sealed

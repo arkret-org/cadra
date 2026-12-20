@@ -245,7 +245,7 @@ fn original_recording_proof_binds_pending_revision_and_closes_at_deadline() {
         .envelope_bytes(&event)
         .unwrap();
     let verify = |k: &SigningKey| {
-        arkret_signatures::verify_ed25519_detached_jws_proof_with_digest_suite(
+        arkret_signatures::verify_ed25519_event_proof_with_digest_suite(
             event.producer_proof.as_ref().unwrap(),
             &bytes,
             &event.actor_id,

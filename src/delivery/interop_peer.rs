@@ -24,10 +24,17 @@ async fn independent_coland_peer() {
     let did = arkret_wire::Did::new(env("CADRA_TEST_DID")).unwrap();
     let method = DidUrl::new(format!("{did}#capture")).unwrap();
     let source = arkret_wire::project_did_to_core_id(&did).unwrap();
+    let key_agreement_method = DidUrl::new(format!("{did}#key-agreement")).unwrap();
     let mut seed = [0; 32];
     let rng = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().secure_random;
     rng.fill(&mut seed).unwrap();
     let key = signing_key_from_seed(&seed);
+    let hpke_private = crate::handoff::derive_key_agreement_private_key(&seed).unwrap();
+    let hpke_public = arkret_crypto::hpke::x25519_public_key(&*hpke_private).unwrap();
+    println!(
+        "CADRA_KEY_AGREEMENT={}",
+        crate::handoff::encode_x25519_multikey_multibase(&hpke_public)
+    );
     println!(
         "CADRA_PUBLIC={}",
         arkret_canonical::ed25519_pubkey_to_did_key_multibase(key.verifying_key().as_bytes())
@@ -122,6 +129,8 @@ async fn independent_coland_peer() {
             },
             &client,
             &method,
+            &key_agreement_method,
+            &*hpke_private,
             &key,
         )
         .await;
@@ -135,6 +144,8 @@ async fn segment_peer(
     delivery: CaptureDelivery<'_>,
     client: &reqwest::Client,
     method: &DidUrl,
+    key_agreement_method: &DidUrl,
+    hpke_private: &[u8; 32],
     key: &SigningKey,
 ) {
     use arkret_models_collaboration::events_payloads::call::*;
@@ -143,8 +154,20 @@ async fn segment_peer(
     let mut input = std::io::stdin().lock();
     let mut line = String::new();
     input.read_line(&mut line).unwrap();
-    let (start, context, deadline, length, selection): (
+    let (
+        start,
+        policy,
+        mls_state,
+        sender_public_key_multibase,
+        context,
+        deadline,
+        length,
+        selection,
+    ): (
         CommittedEventFullView,
+        CommittedEventFullView,
+        CommittedEventFullView,
+        String,
         CallRecordingEncryptionContext,
         arkret_canonical::Timestamp,
         usize,
@@ -191,8 +214,31 @@ async fn segment_peer(
             && arkret_canonical::Timestamp::now() < deadline
             && deadline <= start.commit.committed_at + jiff::SignedDuration::from_secs(30)
     );
-    let mut segment = zeroize::Zeroizing::new([0u8; 32]);
-    input.read_exact(&mut *segment).unwrap();
+    let dek_binding = crate::handoff::reconstruct_verified_dek_binding(
+        delivery.source,
+        key_agreement_method,
+        "recording-focus",
+        &start,
+        &policy,
+        &mls_state,
+    )
+    .unwrap();
+    let mut handoff_line = String::new();
+    input.read_line(&mut handoff_line).unwrap();
+    let handoff: crate::handoff::SignedCaptureDekHandoff =
+        serde_json::from_str(&handoff_line).unwrap();
+    let mut dedup = crate::handoff::CaptureHandoffDeduplicator::memory();
+    let segment = handoff
+        .verify_and_open(
+            &dek_binding,
+            &sender_public_key_multibase,
+            hpke_private,
+            start.commit.committed_at,
+            deadline,
+            arkret_canonical::Timestamp::now(),
+            &mut dedup,
+        )
+        .unwrap();
     let mut audio = zeroize::Zeroizing::new(vec![0; length]);
     input.read_exact(&mut audio).unwrap();
     assert!(audio.starts_with(b"OggS") && arkret_canonical::Timestamp::now() < deadline);

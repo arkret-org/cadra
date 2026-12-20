@@ -2,6 +2,7 @@
 //! Media ingress and capture authorization remain the caller’s responsibility.
 
 pub mod delivery;
+pub mod handoff;
 mod spool;
 pub mod track;
 use spool::Spool;
