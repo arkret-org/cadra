@@ -36,6 +36,10 @@ fn frozen_bytes_and_descriptor_are_accepted_by_the_sdk_decoder() {
     }
     let frozen = spool.finish().unwrap();
     let descriptor = frozen.descriptor();
+    assert_eq!(
+        artifact.encryption.key_commitment,
+        descriptor.encryption().key_commitment
+    );
     artifact.encryption = descriptor.encryption().clone();
     artifact.blob_ref = descriptor.blob_ref().clone();
     artifact.size_bytes = descriptor.size_bytes();
@@ -47,6 +51,9 @@ fn frozen_bytes_and_descriptor_are_accepted_by_the_sdk_decoder() {
             .as_slice(),
         input
     );
+    artifact.encryption.key_commitment =
+        arkret_wire::Hash::new(arkret_canonical::sha256_digest(b"different content key")).unwrap();
+    assert!(decrypt_recording(&KEY, &artifact, frozen.ciphertext()).is_err());
 }
 
 #[test]

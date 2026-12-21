@@ -24,7 +24,7 @@ use arkret_wire::{
     ActorId, Base64UrlString, CallId, CallRecordingId, CommittedEventFullView, Did, DidCoreId,
     DidUrl, EventKind, project_did_to_core_id,
 };
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -354,7 +354,7 @@ impl SignedCaptureDekHandoff {
         }
         let sender_key_bytes = decode_ed25519_multibase(sender_public_key_multibase)
             .map_err(|e| Error::Protocol(format!("invalid sender public key: {e}")))?;
-        let verifying_key = VerifyingKey::from_bytes(&sender_key_bytes)
+        let verifying_key = arkret_signatures::native_ed25519_key(&sender_key_bytes)
             .map_err(|_| Error::Protocol("invalid Ed25519 sender verifying key".into()))?;
         let raw_sig = base64url_decode(self.signature.as_str().as_bytes())?;
         if raw_sig.len() != 64 || base64url_encode(&raw_sig) != self.signature.as_str() {
@@ -373,9 +373,11 @@ impl SignedCaptureDekHandoff {
             &self.sender_verification_method,
             self.expires_at,
         )?;
-        verifying_key.verify(&transcript, &signature).map_err(|_| {
-            Error::Crypto("capture DEK handoff signature verification failed".into())
-        })?;
+        verifying_key
+            .verify_strict(&transcript, &signature)
+            .map_err(|_| {
+                Error::Crypto("capture DEK handoff signature verification failed".into())
+            })?;
 
         let dek = binding.open(recipient_private_key, &self.sealed_dek)?;
         dedup.accept(

@@ -29,6 +29,7 @@
       "algorithm": "MLS",
       "group_state_ref": "ak:event:Afxo20knrlp2e1BHmy38RD6AiQQWgmCmG-dlctIZsb7S"
     },
+    "key_commitment": "sha256:16828ac42836af1764b68e7d5947056875a224d1e925cd40f60820a1cdef83d5",
     "nonce_prefix": "AAECAwQFBgcICQoLDA0ODxAREg",
     "segment_bytes": 1024
   },
