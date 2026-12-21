@@ -10,16 +10,16 @@ bytes = "1"
 memmap2 = "0.9"
 tempfile = "3"
 sha2 = "0.11"
-arkret-canonical = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "4d854d51174a7ba62e3b3920337ba47b510f0a38" }
-arkret-crypto = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "4d854d51174a7ba62e3b3920337ba47b510f0a38", default-features = false, features = ["call-recording", "hpke"] }
-arkret-egress-reqwest = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "4d854d51174a7ba62e3b3920337ba47b510f0a38" }
-arkret-models-crypto = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "4d854d51174a7ba62e3b3920337ba47b510f0a38", default-features = false }
-arkret-models-discovery = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "4d854d51174a7ba62e3b3920337ba47b510f0a38" }
-arkret-models-identity = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "4d854d51174a7ba62e3b3920337ba47b510f0a38" }
-arkret-models-collaboration = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "4d854d51174a7ba62e3b3920337ba47b510f0a38" }
-arkret-models-kernel = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "4d854d51174a7ba62e3b3920337ba47b510f0a38", default-features = false }
-arkret-signatures = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "4d854d51174a7ba62e3b3920337ba47b510f0a38" }
-arkret-wire = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "4d854d51174a7ba62e3b3920337ba47b510f0a38" }
+arkret-canonical = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "1ae8814c1e8d77f2cdb5719537c6afe7e2e449b2" }
+arkret-crypto = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "1ae8814c1e8d77f2cdb5719537c6afe7e2e449b2", default-features = false, features = ["call-recording", "hpke"] }
+arkret-egress-reqwest = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "1ae8814c1e8d77f2cdb5719537c6afe7e2e449b2" }
+arkret-models-crypto = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "1ae8814c1e8d77f2cdb5719537c6afe7e2e449b2", default-features = false }
+arkret-models-discovery = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "1ae8814c1e8d77f2cdb5719537c6afe7e2e449b2" }
+arkret-models-identity = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "1ae8814c1e8d77f2cdb5719537c6afe7e2e449b2" }
+arkret-models-collaboration = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "1ae8814c1e8d77f2cdb5719537c6afe7e2e449b2" }
+arkret-models-kernel = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "1ae8814c1e8d77f2cdb5719537c6afe7e2e449b2", default-features = false }
+arkret-signatures = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "1ae8814c1e8d77f2cdb5719537c6afe7e2e449b2" }
+arkret-wire = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "1ae8814c1e8d77f2cdb5719537c6afe7e2e449b2" }
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
