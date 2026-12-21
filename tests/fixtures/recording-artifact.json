@@ -13,7 +13,7 @@
   "media_type": "audio/ogg",
   "encryption": {
     "encryption_algorithm": "mls_exporter_aead_xchacha20poly1305_stream",
-    "exporter_label": "ak.rtc-recording-key/v1",
+    "exporter_label": "ak.rtc-recording-key-v1",
     "context": {
       "scope_ref": {
         "kind": "realm",
