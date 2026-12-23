@@ -128,8 +128,9 @@ fn sign(
             &a.retention,
         ),
     };
-    if !(stopped_at..stopped_at + jiff::SignedDuration::from_secs(120)).contains(&now)
-        || created > now
+    if !arkret_wire::ProtocolTimeToleranceScenario::CaptureEvent.accepts_at(stopped_at, now)
+        || now >= stopped_at + jiff::SignedDuration::from_secs(120)
+        || !arkret_wire::ProtocolTimeToleranceScenario::CaptureEvent.accepts_at(created, now)
         || retention
             .retention_expires_at
             .is_some_and(|expiry| expiry <= now)
@@ -231,6 +232,8 @@ fn original_recording_proof_binds_pending_revision_and_closes_at_deadline() {
             at + jiff::SignedDuration::from_millis(ms),
         )
     };
+    assert!(attempt(-30_001).is_err());
+    assert!(attempt(-30_000).is_ok());
     assert!(attempt(120000).is_err());
     let event = attempt(119999).unwrap().into_event();
     assert_eq!(event.actor_id, ActorId::service(source));

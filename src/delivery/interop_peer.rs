@@ -211,8 +211,11 @@ async fn segment_peer(
     assert!(
         length > 0
             && length <= 65536
-            && arkret_canonical::Timestamp::now() < deadline
-            && deadline <= start.commit.committed_at + jiff::SignedDuration::from_secs(30)
+            && arkret_wire::ProtocolTimeToleranceScenario::CaptureStart.accepts_window(
+                start.commit.committed_at,
+                deadline,
+                arkret_canonical::Timestamp::now()
+            )
     );
     let dek_binding = crate::handoff::reconstruct_verified_dek_binding(
         delivery.source,

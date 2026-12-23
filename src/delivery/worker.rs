@@ -263,9 +263,10 @@ pub async fn run() -> WorkerResult<()> {
     if stop.commit.stream_ref != start.commit.stream_ref
         || stop.commit.previous_commit_ref.as_ref() != Some(&start.commit.commit_id)
         || stop.commit.committed_at < start.commit.committed_at
-        || !(stop.commit.committed_at
-            ..stop.commit.committed_at + jiff::SignedDuration::from_secs(120))
-            .contains(&now)
+        || !arkret_wire::ProtocolTimeToleranceScenario::CaptureEvent
+            .accepts_at(stop.commit.committed_at, now)
+        || now >= stop.commit.committed_at + jiff::SignedDuration::from_secs(120)
+        || !arkret_wire::ProtocolTimeToleranceScenario::CaptureEvent.accepts_at(created_at, now)
         || serde_json::json!(stop.event.payload) != expected_stop
     {
         return Err("stop cut changed".into());
@@ -303,21 +304,6 @@ pub async fn run() -> WorkerResult<()> {
         std::io::stdout().flush()?;
         (digest, lock)
     };
-    // Only the accepted Stop is a lower bound on the Station clock. The
-    // worker clock can run ahead, especially on guest boot. Preserve the
-    // frozen artifact on retries and never extend its publication window.
-    let gap = created_at - stop.commit.committed_at.min(Timestamp::now());
-    if gap > jiff::SignedDuration::ZERO {
-        let delay = std::time::Duration::try_from(gap)?;
-        if delay > std::time::Duration::from_secs(3) {
-            return Err("artifact requires clock review".into());
-        }
-        eprintln!(
-            "Cadra frozen artifact ahead of the clock bound by {} ms",
-            delay.as_millis()
-        );
-        tokio::time::sleep(delay).await;
-    }
     if arkret_canonical::Timestamp::now()
         >= stop.commit.committed_at + jiff::SignedDuration::from_secs(120)
     {

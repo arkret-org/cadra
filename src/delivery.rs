@@ -203,10 +203,10 @@ impl CaptureDelivery<'_> {
         {
             return Err(WireError::Protocol("unavailable capture upload route".into()).into());
         }
-        let remaining = jiff::SignedDuration::from_secs(120)
-            - (arkret_canonical::Timestamp::now() - stopped_at);
+        let now = arkret_canonical::Timestamp::now();
+        let remaining = jiff::SignedDuration::from_secs(120) - (now - stopped_at);
         if remaining <= jiff::SignedDuration::ZERO
-            || remaining > jiff::SignedDuration::from_secs(120)
+            || !arkret_wire::ProtocolTimeToleranceScenario::CaptureEvent.accepts_at(stopped_at, now)
         {
             return Err(WireError::Protocol("capture outside finalization window".into()).into());
         }

@@ -53,9 +53,11 @@ pub(super) async fn capture(
             })
         || !(1..=limits.bytes).contains(&length)
         || !(1..=limits.duration_ms).contains(&duration_ms)
-        || deadline > start.commit.committed_at + jiff::SignedDuration::from_secs(30)
-        || arkret_canonical::Timestamp::now() < start.commit.committed_at
-        || arkret_canonical::Timestamp::now() >= deadline
+        || !arkret_wire::ProtocolTimeToleranceScenario::CaptureStart.accepts_window(
+            start.commit.committed_at,
+            deadline,
+            Timestamp::now(),
+        )
     {
         return Err("capture fence refused".into());
     }
@@ -224,15 +226,10 @@ pub(super) async fn capture(
     println!("CADRA_SEALED");
     std::io::stdout().flush()?;
     let stop: CommittedEventFullView = serde_json::from_str(&read_control(input)?)?;
-    // Never stamp the artifact before the Station's Stop. Wait out a small
-    // clock difference, keeping the original cut and both deadlines intact.
-    let now = arkret_canonical::Timestamp::now();
-    if stop.commit.committed_at > now {
-        let delay = std::time::Duration::try_from(stop.commit.committed_at - now)?;
-        if delay > std::time::Duration::from_secs(3) {
-            return Err("station clock too far ahead".into());
-        }
-        tokio::time::sleep(delay).await;
+    if !arkret_wire::ProtocolTimeToleranceScenario::MediaInteraction
+        .accepts_at(stop.commit.committed_at, Timestamp::now())
+    {
+        return Err("stop outside the live media interaction window".into());
     }
     let (artifact, bytes) = match frozen {
         Frozen::Audio(frozen) => {

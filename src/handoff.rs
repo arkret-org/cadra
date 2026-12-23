@@ -344,9 +344,11 @@ impl SignedCaptureDekHandoff {
     ) -> Result<Zeroizing<[u8; 32]>> {
         validate_sender_method(&self.sender_actor_id, &self.sender_verification_method)?;
         if self.expires_at != expected_deadline
-            || self.expires_at > committed_at + jiff::SignedDuration::from_secs(30)
-            || now < committed_at
-            || now >= self.expires_at
+            || !arkret_wire::ProtocolTimeToleranceScenario::CaptureDek.accepts_window(
+                committed_at,
+                self.expires_at,
+                now,
+            )
         {
             return Err(Error::Protocol(
                 "capture DEK handoff is outside the authorized Start window".into(),
@@ -609,6 +611,19 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let mut dedup = CaptureHandoffDeduplicator::with_directory(Some(dir.path())).unwrap();
+        assert!(
+            handoff
+                .verify_and_open(
+                    &binding,
+                    &sender_pub_mb,
+                    &hpke_private,
+                    committed_at,
+                    deadline,
+                    committed_at + jiff::SignedDuration::from_secs(35),
+                    &mut dedup
+                )
+                .is_err()
+        );
         let opened = handoff
             .verify_and_open(
                 &binding,
@@ -621,6 +636,34 @@ mod tests {
             )
             .unwrap();
         assert_eq!(*opened, dek);
+        for (at, accepted) in [
+            (
+                committed_at - jiff::SignedDuration::from_millis(30_000),
+                true,
+            ),
+            (
+                committed_at - jiff::SignedDuration::from_millis(30_001),
+                false,
+            ),
+            (deadline - jiff::SignedDuration::from_millis(1), true),
+            (deadline, false),
+            (deadline + jiff::SignedDuration::from_secs(5), false),
+        ] {
+            assert_eq!(
+                handoff
+                    .verify_and_open(
+                        &binding,
+                        &sender_pub_mb,
+                        &hpke_private,
+                        committed_at,
+                        deadline,
+                        at,
+                        &mut dedup
+                    )
+                    .is_ok(),
+                accepted
+            );
+        }
 
         // Exact retry under a fresh HPKE encapsulation of the same DEK and binding succeeds.
         let retry = SignedCaptureDekHandoff::seal_and_sign(
