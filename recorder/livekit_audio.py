@@ -152,7 +152,25 @@ def connect_reason(error):
 async def main():
     import livekit.rtc  # Load native dependencies before the authorization window.
     reader = asyncio.StreamReader(limit=16384)
-    await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+    loop = asyncio.get_running_loop()
+    if os.name == "nt":
+        # Windows inherited stdin is synchronous. A stalled permit must never
+        # block the RTC event loop or keep this single-use process alive.
+        import threading
+
+        def forward():
+            try:
+                while data := os.read(0, 16384):
+                    loop.call_soon_threadsafe(reader.feed_data, data)
+            except OSError:
+                pass
+            finally:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(reader.feed_eof)
+
+        threading.Thread(target=forward, daemon=True).start()
+    else:
+        await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
     print("ARMED", flush=True)
     lease = json.loads(await reader.readline())
     try:

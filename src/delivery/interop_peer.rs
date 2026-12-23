@@ -90,28 +90,35 @@ async fn independent_coland_peer() {
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .unwrap();
-    let signed = delivery
-        .sign(
-            &upload,
-            &method,
-            &key,
-            arkret_canonical::Timestamp::now().as_second(),
-        )
-        .unwrap();
-    for expected in [403, 401] {
-        let mut post = client.post(endpoint.clone());
-        for (name, value) in &signed.request.headers {
-            post = post.header(name, value);
-        }
-        let response = post
-            .body(signed.body.parts().concat())
-            .send()
-            .await
+    // Real signed requests cross TLS. An in-window request reaches the missing
+    // grant (403), while out-of-window timestamps and exact replays stop at 401.
+    for (offset, statuses) in [
+        (-35, &[401u16][..]),
+        (35, &[401][..]),
+        (25, &[403, 401][..]),
+    ] {
+        let signed = delivery
+            .sign(
+                &upload,
+                &method,
+                &key,
+                arkret_canonical::Timestamp::now().as_second() + offset,
+            )
             .unwrap();
-        let status = response.status().as_u16();
-        let text = response.text().await.unwrap();
-        println!("Coland POST {status} {text}");
-        assert_eq!(status, expected);
+        for &expected in statuses {
+            let mut post = client.post(endpoint.clone());
+            for (name, value) in &signed.request.headers {
+                post = post.header(name, value);
+            }
+            let response = post
+                .body(signed.body.parts().concat())
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            eprintln!("Cadra TLS upload signed offset {offset:+}s observed HTTP {status}");
+            assert_eq!(status, expected);
+        }
     }
     let err = delivery
         .send_once(&client, &upload, &method, &key)
