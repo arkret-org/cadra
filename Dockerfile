@@ -2,6 +2,7 @@
 FROM rust:bookworm AS build
 RUN apt-get update && apt-get install -y --no-install-recommends cmake python3 && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
+COPY --from=sdk / /arkret-rust-sdk/
 COPY Cargo.toml Cargo.lock ./
 COPY src/ src/
 COPY deploy/install.py deploy/supervisor.py deploy/

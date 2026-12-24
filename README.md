@@ -12,6 +12,8 @@ Cadra 不充当一般 SFU、附件存储或治理站。单段产物密钥不是�
 
 ## 容器发布
 
+本机构建镜像时用 `docker buildx build --build-context sdk=../arkret-rust-sdk .` 提供相邻的 SDK 源码。CI 在两个架构上使用 Rust 测试检出的同一 SDK 提交。
+
 GitHub Actions 的 Docker Images 在 PR 上构建并检查 Linux amd64 和 arm64 镜像。合入 main 后发布到 `ghcr.io/arkret-org/cadra`，标签为 `edge`、`main`、`sha-<短提交号>`。发布 GitHub Release 后生成版本标签，最新稳定版维护 `latest`。手动运行可填写已发布的 `release_tag`。配置 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN` 后，Release 同步到 Docker Hub。首次发布后检查 GHCR 包对消费方的读取权限，正式部署使用清单摘要。
 
 镜像以 UID/GID 10002 运行单任务监督进程，不监听端口。控制端须提供私有 stdin/stdout、专用的 0700 可写 `CADRA_JOB` 目录、只读凭据目录 `CREDENTIALS_DIRECTORY` 下独占的 `cadra.seed` 和下文的站点参数。根文件系统可以只读。采集脚本位于 `/opt/cadra/livekit_audio.py`，由可信控制端另行隔离运行，不挂载签名凭据。没有任务配置时容器拒绝启动。不要把它配置成随站点常驻或自动重启的服务。

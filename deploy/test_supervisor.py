@@ -11,10 +11,12 @@ else:
     from supervisor import persist, protect, systemd_seed
 
 
+TEST_ROOT = "/dev/shm" if Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK) else None
+
+
 class RecoveryTests(unittest.TestCase):
     def test_immutable_handoff(self):
-        root = "/dev/shm" if os.name == "posix" else None
-        with tempfile.TemporaryDirectory(dir=root) as d:
+        with tempfile.TemporaryDirectory(dir=TEST_ROOT) as d:
             target = Path(d) / "intent"
             persist(target, b"first")
             with self.assertRaises(FileExistsError):
@@ -23,7 +25,7 @@ class RecoveryTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "Linux credential")
     def test_private_seed_only(self):
-        with tempfile.TemporaryDirectory(dir="/dev/shm") as directory:
+        with tempfile.TemporaryDirectory(dir=TEST_ROOT) as directory:
             path = Path(directory) / "cadra.seed"
             path.write_bytes(secrets.token_bytes(32))
             path.chmod(0o400)

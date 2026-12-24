@@ -128,9 +128,10 @@ fn persist_parts(outbox: &std::path::Path, name: &str, parts: &[&[u8]]) -> Worke
     let pending = outbox.join(format!("{name}.{}.pending", u128::from_ne_bytes(salt)));
     let target = outbox.join(name);
     let mut file = options.open(&pending)?;
-    let written = parts
-        .iter()
-        .try_for_each(|part| file.write_all(part))
+    let total = parts.iter().map(|part| part.len()).sum();
+    let written = crate::spool::check_space(&file, total)
+        .map_err(std::io::Error::other)
+        .and_then(|()| parts.iter().try_for_each(|part| file.write_all(part)))
         .and_then(|()| file.sync_all());
     drop(file);
     let published = written.and_then(|()| std::fs::hard_link(&pending, &target));

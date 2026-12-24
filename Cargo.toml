@@ -30,6 +30,9 @@ url = "2"
 getrandom = "0.4"
 zeroize = "1"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 tokio-rustls = "0.26"
