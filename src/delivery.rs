@@ -259,6 +259,8 @@ impl CaptureDelivery<'_> {
             arkret_canonical::Timestamp::now().as_second(),
         )?;
         let mut post = client.post(self.endpoint.clone());
+        #[cfg(test)]
+        let original_headers = signed.request.headers.clone();
         for (name, value) in signed.request.headers {
             post = post.header(name, value);
         }
@@ -308,6 +310,38 @@ impl CaptureDelivery<'_> {
         let outcome = serde_json::from_slice(&bytes)
             .map_err(|_| WireError::Protocol("invalid capture upload response".into()))?;
         upload.check_response(&outcome)?;
+        // The isolated integration peer exports only the signed ciphertext
+        // exchange. Production builds have neither this switch nor this pipe.
+        #[cfg(test)]
+        if std::env::var_os("CADRA_TEST_TRACE_UPLOAD").is_some() {
+            let encoded = |bytes: &[u8]| arkret_canonical::base64url_encode(bytes);
+            let body = serde_json::json!({
+                "artifact":upload.artifact(),
+                "stopped_state_commit_id":upload.stopped_state_commit_id(),
+                "content":encoded(parts[1]),
+            });
+            let headers = original_headers
+                .into_iter()
+                .collect::<std::collections::BTreeMap<_, _>>();
+            println!(
+                "CADRA_EXCHANGE={}",
+                serde_json::json!({
+                    "wire":encoded(&parts.concat()),
+                    "exchange":{
+                        "operation_id":arkret_wire::ServiceOperationId::EdgeCaptureBlobCommandUploadV1,
+                        "method":signed.request.method,
+                        "url":signed.request.target_uri,
+                        "explicit_request_headers":headers,
+                        "request_body":body,
+                        "request_json_base64url":encoded(&serde_json::to_vec(&body).unwrap()),
+                        "response_status":status.as_u16(),
+                        "response_body":outcome,
+                        "decoded_response_bytes_base64url":encoded(&bytes),
+                        "observed_at":arkret_canonical::Timestamp::now(),
+                    }
+                })
+            );
+        }
         Ok(outcome)
     }
 }
