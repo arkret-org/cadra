@@ -14,12 +14,12 @@ use arkret_canonical::{
 };
 use arkret_crypto::call_recording::handoff::CaptureDekBinding;
 use arkret_crypto::{Error, Result, hpke};
+use arkret_models_collaboration::events_payloads::RealmSettingsUpdatePayload;
 use arkret_models_collaboration::events_payloads::call::{
     CallRecordingStartPayload, CaptureProducer, RecordingMode,
 };
 use arkret_models_crypto::{MlsCommitPayload, RecordingCaptureKind};
 use arkret_models_kernel::events_payloads::mls::MlsGenesisPayload;
-use arkret_models_kernel::events_payloads::realm::RealmPolicyBundlePayload;
 use arkret_wire::{
     ActorId, Base64UrlString, CallId, CallRecordingId, CommittedEventFullView, Did, DidCoreId,
     DidUrl, EventKind, project_did_to_core_id,
@@ -122,7 +122,7 @@ fn verify_original_commit(row: &CommittedEventFullView, expected_kind: EventKind
 }
 
 /// Reconstruct [`CaptureDekBinding`] strictly from verified `ak.call.recording.start`,
-/// `ak.realm.policy_bundle`, and `ak.mls.genesis` / `ak.mls.commit` originals.
+/// `ak.realm.settings.update`, and `ak.mls.genesis` / `ak.mls.commit` originals.
 pub fn reconstruct_verified_dek_binding(
     source: &DidCoreId,
     recipient_key_id: &DidUrl,
@@ -162,21 +162,50 @@ pub fn reconstruct_verified_dek_binding(
         ));
     }
 
-    verify_original_commit(policy, EventKind::RealmPolicyBundle)?;
+    verify_original_commit(policy, EventKind::RealmSettingsUpdate)?;
     if policy.commit.stream_ref != start.commit.stream_ref
         || policy.event.scope_ref != start.event.scope_ref
         || policy.commit.stream_position >= start.commit.stream_position
     {
         return Err(Error::Protocol(
-            "Realm policy bundle does not govern the Start commit".into(),
+            "Realm settings do not govern the Start commit".into(),
         ));
     }
-    let policy_payload: RealmPolicyBundlePayload =
+    let update: RealmSettingsUpdatePayload =
         serde_json::from_value(serde_json::json!(policy.event.payload))
-            .map_err(|e| Error::Protocol(format!("invalid RealmPolicyBundle payload: {e}")))?;
-    if policy_payload.media_service_decryption_allowed != Some(true) {
+            .map_err(|e| Error::Protocol(format!("invalid Realm settings update: {e}")))?;
+    update
+        .validate()
+        .map_err(|e| Error::Protocol(e.to_string()))?;
+    let policy_payload = &update.settings.policy_components;
+    if policy_payload.media_service_decryption_allowed != Some(true)
+        || !update
+            .settings
+            .media_service
+            .as_ref()
+            .is_some_and(|service| {
+                &service.service_id == source
+                    && service
+                        .foci
+                        .iter()
+                        .any(|focus| focus.focus_id.as_str() == focus_id)
+            })
+        || !update
+            .settings
+            .plaintext_visible_services
+            .iter()
+            .any(|service| {
+                &service.service_id == source
+                    && service
+                        .expires_at
+                        .is_none_or(|at| at > start.commit.committed_at)
+                    && service
+                        .data_classes
+                        .contains(&arkret_wire::PlaintextDataClassKind::MediaPlaintext)
+            })
+    {
         return Err(Error::Protocol(
-            "Realm policy bundle forbids media service decryption".into(),
+            "Realm settings forbid media service decryption".into(),
         ));
     }
 

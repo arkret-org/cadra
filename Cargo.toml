@@ -10,16 +10,16 @@ bytes = "1"
 memmap2 = "0.9"
 tempfile = "3"
 sha2 = "0.11"
-arkret-canonical = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "ca572acab2060dc04743167f6dc104597ec70c57" }
-arkret-crypto = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "ca572acab2060dc04743167f6dc104597ec70c57", default-features = false, features = ["call-recording", "hpke"] }
-arkret-egress-reqwest = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "ca572acab2060dc04743167f6dc104597ec70c57" }
-arkret-models-crypto = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "ca572acab2060dc04743167f6dc104597ec70c57", default-features = false }
-arkret-models-discovery = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "ca572acab2060dc04743167f6dc104597ec70c57" }
-arkret-models-identity = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "ca572acab2060dc04743167f6dc104597ec70c57" }
-arkret-models-collaboration = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "ca572acab2060dc04743167f6dc104597ec70c57" }
-arkret-models-kernel = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "ca572acab2060dc04743167f6dc104597ec70c57", default-features = false }
-arkret-signatures = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "ca572acab2060dc04743167f6dc104597ec70c57" }
-arkret-wire = { git = "https://github.com/arkret-org/arkret-rust-sdk.git", rev = "ca572acab2060dc04743167f6dc104597ec70c57" }
+arkret-canonical = { path = "../arkret-rust-sdk/crates/canonical", version = "0.3.0" }
+arkret-crypto = { path = "../arkret-rust-sdk/crates/crypto", version = "0.3.0", default-features = false, features = ["call-recording", "hpke"] }
+arkret-egress-reqwest = { path = "../arkret-rust-sdk/crates/egress-reqwest", version = "0.3.0" }
+arkret-models-crypto = { path = "../arkret-rust-sdk/crates/models-crypto", version = "0.3.0", default-features = false }
+arkret-models-discovery = { path = "../arkret-rust-sdk/crates/models-discovery", version = "0.3.0" }
+arkret-models-identity = { path = "../arkret-rust-sdk/crates/models-identity", version = "0.3.0" }
+arkret-models-collaboration = { path = "../arkret-rust-sdk/crates/models-collaboration", version = "0.3.0" }
+arkret-models-kernel = { path = "../arkret-rust-sdk/crates/models-kernel", version = "0.3.0", default-features = false }
+arkret-signatures = { path = "../arkret-rust-sdk/crates/signatures", version = "0.3.0" }
+arkret-wire = { path = "../arkret-rust-sdk/crates/wire", version = "0.3.0" }
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
