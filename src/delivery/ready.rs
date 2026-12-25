@@ -5,7 +5,8 @@ use arkret_canonical::Timestamp;
 use arkret_models_collaboration::{
     events_payloads::call::{
         CallRecordingArtifact, CallRecordingMetadata, CallRecordingState, CallRecordingTransition,
-        CallStatePayload, CallTranscriptMetadata, CallTranscriptState, CallTranscriptTransition,
+        CallRecordingTransitionFrom, CallStatePayload, CallTranscriptMetadata, CallTranscriptState,
+        CallTranscriptTransition, CallTranscriptTransitionFrom,
     },
     objects::{blob::BlobUploadResponseBody, capture_blob::CaptureBlobArtifact},
 };
@@ -152,7 +153,7 @@ fn sign(
         CaptureBlobArtifact::Recording(a) => {
             payload.recording_transition = Some(CallRecordingTransition {
                 recording_id: a.recording_id.clone(),
-                from: CallRecordingState::Stopped,
+                from: CallRecordingTransitionFrom::Stopped,
                 to: CallRecordingState::Ready,
                 expected_commit_id: Some(pending),
                 timeout_basis: None,
@@ -165,7 +166,7 @@ fn sign(
         CaptureBlobArtifact::Transcript(a) => {
             payload.transcript_transition = Some(CallTranscriptTransition {
                 recording_id: a.recording_id.clone(),
-                from: CallTranscriptState::Stopped,
+                from: CallTranscriptTransitionFrom::Stopped,
                 to: CallTranscriptState::Ready,
                 expected_commit_id: Some(pending),
                 timeout_basis: None,
