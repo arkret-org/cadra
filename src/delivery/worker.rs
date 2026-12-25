@@ -214,7 +214,7 @@ pub async fn run() -> WorkerResult<()> {
         .ok_or("missing capture grant")?;
     let expected_origin = CaptureOrigin::MediaService {
         media_service_id: source.clone(),
-        focus_id: env("CADRA_FOCUS")?,
+        focus_handle: env("CADRA_FOCUS")?,
     };
     let (scope, origin, capability) = match &artifact {
         CaptureBlobArtifact::Recording(a) => {

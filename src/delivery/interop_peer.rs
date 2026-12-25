@@ -200,7 +200,7 @@ async fn segment_peer(
             recording_id: opening.recording_id.clone(),
             recording_start_event_id: start.event.event_id.clone(),
             origin: CaptureOrigin::MediaService {
-                focus_id: "recording-focus".into(),
+                focus_handle: "recording-focus".into(),
                 media_service_id: delivery.source.clone()
             }
         }

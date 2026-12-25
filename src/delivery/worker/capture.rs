@@ -105,7 +105,7 @@ pub(super) async fn capture(
     }
     let expected = CaptureOrigin::MediaService {
         media_service_id: source.clone(),
-        focus_id: focus,
+        focus_handle: focus,
     };
     let frozen = match opening.capture_kind {
         RecordingCaptureKind::Recording => {

@@ -126,7 +126,7 @@ fn verify_original_commit(row: &CommittedEventFullView, expected_kind: EventKind
 pub fn reconstruct_verified_dek_binding(
     source: &DidCoreId,
     recipient_key_id: &DidUrl,
-    focus_id: &str,
+    focus_handle: &str,
     start: &CommittedEventFullView,
     policy: &CommittedEventFullView,
     mls_state: &CommittedEventFullView,
@@ -188,7 +188,7 @@ pub fn reconstruct_verified_dek_binding(
                     && service
                         .foci
                         .iter()
-                        .any(|focus| focus.focus_id.as_str() == focus_id)
+                        .any(|focus| focus.focus_handle.as_str() == focus_handle)
             })
         || !update
             .settings
@@ -275,7 +275,7 @@ pub fn reconstruct_verified_dek_binding(
         capture_kind: opening.capture_kind,
         scope_ref: start.event.scope_ref.clone(),
         call_id: opening.call_id,
-        focus_id: focus_id.to_owned(),
+        focus_handle: focus_handle.to_owned(),
         recording_id: opening.recording_id,
         start_event_id: start.event.event_id.clone(),
         start_commit_id: start.commit.commit_id.clone(),
@@ -591,7 +591,7 @@ mod tests {
             capture_kind: RecordingCaptureKind::Recording,
             scope_ref: ScopeRef::realm(RealmId::new(format!("ak:realm:{suffix}")).unwrap()),
             call_id: CallId::new(format!("ak:call:{suffix}")).unwrap(),
-            focus_id: "recording-focus".into(),
+            focus_handle: "recording-focus".into(),
             recording_id: CallRecordingId::new("segment-1").unwrap(),
             start_event_id: EventId::new(format!("ak:event:{suffix}")).unwrap(),
             start_commit_id: StreamCommitId::new(format!("ak:stream_commit:{suffix}")).unwrap(),

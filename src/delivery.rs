@@ -328,7 +328,7 @@ impl CaptureDelivery<'_> {
                 serde_json::json!({
                     "wire":encoded(&parts.concat()),
                     "exchange":{
-                        "operation_id":arkret_wire::ServiceOperationId::EdgeCaptureBlobCommandUploadV1,
+                        "operation":arkret_wire::ServiceOperationId::EdgeCaptureBlobCommandUploadV1,
                         "method":signed.request.method,
                         "url":signed.request.target_uri,
                         "explicit_request_headers":headers,
