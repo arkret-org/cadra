@@ -4,7 +4,7 @@ use super::*;
 use arkret_canonical::Timestamp;
 use arkret_models_collaboration::{
     events_payloads::call::{
-        CallRecordingArtifact, CallRecordingMetadata, CallRecordingState, CallRecordingTransition,
+        CallRecordingMetadata, CallRecordingState, CallRecordingTransition,
         CallRecordingTransitionFrom, CallStatePayload, CallTranscriptMetadata, CallTranscriptState,
         CallTranscriptTransition, CallTranscriptTransitionFrom,
     },
@@ -52,19 +52,7 @@ impl UploadedCapture {
     /// fence through signing. Recheck the original grant, assignment, normal
     /// Stop and pending result under that fence. Forward the returned Event
     /// unchanged via the authorized hosting Station, including on retry.
-    pub fn sign_recording_ready(
-        self,
-        start: &StreamCommit,
-        stop: &StreamCommit,
-        key: &SigningKey,
-        recheck: impl FnOnce(&CallRecordingArtifact, &StreamCommit, &StreamCommit) -> Result<()>,
-    ) -> Result<AuthoredEvent> {
-        self.sign_capture_ready(start, stop, key, |artifact, start, stop| match artifact {
-            CaptureBlobArtifact::Recording(a) => recheck(a, start, stop),
-            _ => Err(WireError::Protocol("expected recording upload".into())),
-        })
-    }
-
+    ///
     /// Recheck the exact variant that the Station acknowledged, without
     /// allowing a recording receipt to authorize a transcript or vice versa.
     pub fn sign_capture_ready(
@@ -215,6 +203,8 @@ fn invalid(e: impl std::fmt::Display) -> WireError {
 #[cfg(test)]
 #[test]
 fn original_recording_proof_binds_pending_revision_and_closes_at_deadline() {
+    use arkret_models_collaboration::events_payloads::call::CallRecordingArtifact;
+
     let artifact: CallRecordingArtifact =
         serde_json::from_str(include_str!("../../tests/fixtures/recording-artifact.json")).unwrap();
     let source = DidCoreId::new("ak:did_core:web:media.example").unwrap();

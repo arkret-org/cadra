@@ -2,6 +2,7 @@
 use super::*;
 use arkret_crypto::call_recording::RecordingStreamEncoder;
 use arkret_models_collaboration::events_payloads::call::CallRecordingArtifact;
+use arkret_models_collaboration::objects::capture_blob::CaptureBlobArtifact;
 use arkret_signatures::http_signature::signing_key_from_seed;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -403,11 +404,14 @@ async fn segment_peer(
             key,
             stop.commit.committed_at,
         )
-        .sign_recording_ready(
+        .sign_capture_ready(
             &start.commit,
             &stop.commit,
             key,
             |artifact, opening, closing| {
+                let CaptureBlobArtifact::Recording(artifact) = artifact else {
+                    return Err(WireError::Protocol("expected recording upload".into()));
+                };
                 if closing.commit_id != head
                     || closing.previous_commit_ref.as_ref() != Some(&opening.commit_id)
                     || artifact.blob_ref != *output.blob_ref()
@@ -438,7 +442,10 @@ async fn segment_peer(
             key,
             stop.commit.committed_at,
         )
-        .sign_recording_ready(&start.commit, &stop.commit, key, |artifact, _, _| {
+        .sign_capture_ready(&start.commit, &stop.commit, key, |artifact, _, _| {
+            let CaptureBlobArtifact::Recording(artifact) = artifact else {
+                return Err(WireError::Protocol("expected recording upload".into()));
+            };
             if revoked.event.payload["grant_id"]
                 == serde_json::json!(artifact.recording_initiator_capability_ref)
             {
