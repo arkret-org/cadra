@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use arkret_canonical::{
     Timestamp, base64url_decode, base64url_encode, canonical_json_bytes, decode_ed25519_multibase,
-    decode_multibase_base58btc, encode_multibase_base58btc,
+    encode_multibase_base58btc,
 };
 use arkret_crypto::call_recording::handoff::CaptureDekBinding;
 use arkret_crypto::{Error, Result, hpke};
@@ -24,7 +24,9 @@ use arkret_wire::{
     ActorId, Base64UrlString, CallId, CallRecordingId, CommittedEventFullView, Did, DidCoreId,
     DidUrl, EventKind, project_did_to_core_id,
 };
-use ed25519_dalek::{Signature, Signer, SigningKey};
+use ed25519_dalek::Signature;
+#[cfg(test)]
+use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -54,22 +56,6 @@ pub fn encode_x25519_multikey_multibase(public_key: &[u8; 32]) -> String {
     prefixed[1] = 0x01;
     prefixed[2..].copy_from_slice(public_key);
     encode_multibase_base58btc(prefixed)
-}
-
-/// Decode a W3C `Multikey` `publicKeyMultibase` (`0xec 0x01 || public_key`) into
-/// its raw 32-byte X25519 public key and check contributory KEM validity.
-pub fn decode_x25519_multikey_multibase(multibase: &str) -> Result<[u8; 32]> {
-    let bytes = decode_multibase_base58btc(multibase)
-        .map_err(|e| Error::Protocol(format!("invalid X25519 multibase: {e}")))?;
-    if bytes.len() != 34 || bytes[..2] != [0xec, 0x01] {
-        return Err(Error::Protocol(
-            "expected X25519 Multikey multicodec (0xec 0x01)".into(),
-        ));
-    }
-    let mut key = [0_u8; 32];
-    key.copy_from_slice(&bytes[2..]);
-    hpke::validate_x25519_recipient_key(&key)?;
-    Ok(key)
 }
 
 /// Derive the default `{did}#key-agreement` method URL from `CADRA_SIGNING_METHOD`
@@ -310,7 +296,7 @@ struct HandoffSigningTranscript<'a> {
 }
 
 impl SignedCaptureDekHandoff {
-    pub fn signing_bytes(
+    fn signing_bytes(
         binding: &CaptureDekBinding,
         sealed_dek: &str,
         sender_actor_id: &ActorId,
@@ -328,8 +314,8 @@ impl SignedCaptureDekHandoff {
         })?)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn seal_and_sign(
+    #[cfg(test)]
+    fn seal_and_sign(
         binding: &CaptureDekBinding,
         recipient_public_key: &[u8; 32],
         dek: &[u8; 32],
@@ -459,10 +445,6 @@ pub struct CaptureHandoffDeduplicator {
 }
 
 impl CaptureHandoffDeduplicator {
-    pub fn memory() -> Self {
-        Self::default()
-    }
-
     pub fn with_directory(dir: Option<&Path>) -> Result<Self> {
         if let Some(path) = dir {
             if !path.is_absolute()
@@ -606,10 +588,9 @@ mod tests {
         let hpke_private = derive_key_agreement_private_key(&service_seed).unwrap();
         let hpke_public = hpke::x25519_public_key(&*hpke_private).unwrap();
         let multibase = encode_x25519_multikey_multibase(&hpke_public);
-        assert_eq!(
-            decode_x25519_multikey_multibase(&multibase).unwrap(),
-            hpke_public
-        );
+        let encoded = arkret_canonical::decode_multibase_base58btc(&multibase).unwrap();
+        assert_eq!(&encoded[..2], &[0xec, 0x01]);
+        assert_eq!(&encoded[2..], hpke_public);
 
         let sender_signing = SigningKey::from_bytes(&[33_u8; 32]);
         let sender_pub_mb =

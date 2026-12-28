@@ -1,4 +1,7 @@
+use arkret_canonical::canonical::sha256_hex_from_slices;
+
 use super::*;
+
 pub(super) fn recover_ready(outbox: &std::path::Path, expected: &str) -> WorkerResult<()> {
     // A supervisor keeps the acknowledged digest in its private job record.
     // Recovery never receives signing material or releases new media.
@@ -60,7 +63,8 @@ pub(super) fn restore(
     let mut header = vec![0; len];
     file.read_exact(&mut header)?;
     let data = crate::Spool::read(&mut file, size - len - 4)?;
-    if digest(&[&encoded, &header, &data]) != handle || file.read(&mut [0; 1])? != 0 {
+    if sha256_hex_from_slices(&[&encoded, &header, &data]) != handle || file.read(&mut [0; 1])? != 0
+    {
         return Err("intent changed".into());
     }
     let (saved, start, stop, artifact): (
@@ -90,23 +94,9 @@ pub(super) fn store(
     }
     let encoded = (header.len() as u32).to_be_bytes();
     let parts: &[&[u8]] = &[&encoded, &header, ciphertext];
-    let handle = digest(parts);
+    let handle = sha256_hex_from_slices(parts);
     persist_parts(outbox, &format!("{handle}.intent"), parts)?;
     Ok(handle)
-}
-
-fn digest(parts: &[&[u8]]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    for part in parts {
-        hash.update(part)
-    }
-    use std::fmt::Write as _;
-    let mut digest = String::with_capacity(64);
-    for byte in hash.finalize() {
-        write!(&mut digest, "{byte:02x}").expect("writing to String cannot fail");
-    }
-    digest
 }
 
 pub(super) fn persist(outbox: &std::path::Path, name: &str, bytes: &[u8]) -> WorkerResult<()> {

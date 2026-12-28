@@ -238,7 +238,7 @@ async fn segment_peer(
     input.read_line(&mut handoff_line).unwrap();
     let handoff: crate::handoff::SignedCaptureDekHandoff =
         serde_json::from_str(&handoff_line).unwrap();
-    let mut dedup = crate::handoff::CaptureHandoffDeduplicator::memory();
+    let mut dedup = crate::handoff::CaptureHandoffDeduplicator::with_directory(None).unwrap();
     let segment = handoff
         .verify_and_open(
             &dek_binding,
