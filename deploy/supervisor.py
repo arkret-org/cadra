@@ -200,7 +200,7 @@ def run():
     env = {k: os.environ[k] for k in (
         "CADRA_STATION", "CADRA_DESTINATION", "CADRA_DOMAIN", "CADRA_SIGNING_METHOD",
         "CADRA_FOCUS")}
-    for name in ("CADRA_TRUST_ROOT", "CADRA_VERIFIED_ROUTE", "CADRA_CAPTURE_MAX_BYTES", "CADRA_CAPTURE_MAX_MS"):
+    for name in ("CADRA_TRUST_ROOT", "CADRA_VERIFIED_ROUTE", "CADRA_CAPTURE_MAX_BYTES", "CADRA_CAPTURE_MAX_MS", "CADRA_DEDUP_MAX_BYTES"):
         if name in os.environ:
             env[name] = os.environ[name]
     if os.name == "nt":

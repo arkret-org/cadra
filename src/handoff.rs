@@ -4,7 +4,7 @@
 //! content-addressed originals. No unauthenticated AAD member is accepted from
 //! the sender, and raw DEK bytes are never persisted to disk.
 
-use std::io::{Read, Write};
+pub(crate) mod ledger;
 use std::path::{Path, PathBuf};
 
 use arkret_canonical::{
@@ -491,65 +491,7 @@ impl CaptureHandoffDeduplicator {
         let mut commitment = [0_u8; 32];
         commitment.copy_from_slice(&hasher.finalize());
 
-        persist_commitment(&self.dir, &format!("{slot}.dedup"), &commitment)
-    }
-}
-
-fn persist_commitment(dir: &Path, name: &str, commitment: &[u8; 32]) -> Result<()> {
-    let mut salt = [0_u8; 16];
-    getrandom::fill(&mut salt).map_err(|_| Error::Crypto("entropy unavailable".into()))?;
-    let pending = dir.join(format!("{name}.{}.pending", u128::from_ne_bytes(salt)));
-    let target = dir.join(name);
-    let mut options = std::fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&pending)
-        .map_err(|e| Error::Protocol(e.to_string()))?;
-    let written = file.write_all(commitment).and_then(|()| file.sync_all());
-    drop(file);
-    let published = written.and_then(|()| std::fs::hard_link(&pending, &target));
-    let _ = std::fs::remove_file(&pending);
-    match published {
-        Ok(()) => {
-            #[cfg(unix)]
-            std::fs::File::open(dir)
-                .and_then(|d| d.sync_all())
-                .map_err(|e| Error::Protocol(e.to_string()))?;
-            Ok(())
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            if !target
-                .symlink_metadata()
-                .map_err(|e| Error::Protocol(e.to_string()))?
-                .is_file()
-            {
-                return Err(Error::Protocol("invalid capture dedup record".into()));
-            }
-            let mut existing = [0_u8; 32];
-            let mut reader =
-                std::fs::File::open(&target).map_err(|e| Error::Protocol(e.to_string()))?;
-            reader
-                .read_exact(&mut existing)
-                .map_err(|_| Error::Protocol("corrupt capture dedup record".into()))?;
-            if reader
-                .read(&mut [0_u8; 1])
-                .map_err(|e| Error::Protocol(e.to_string()))?
-                != 0
-                || &existing != commitment
-            {
-                return Err(Error::Protocol(
-                    "conflicting capture DEK handoff for (call_id, capture_kind, recording_id, mls_epoch)"
-                        .into(),
-                ));
-            }
-            Ok(())
-        }
-        Err(err) => Err(Error::Protocol(err.to_string())),
+        ledger::persist(&self.dir, &slot, &commitment)
     }
 }
 

@@ -86,7 +86,7 @@ pub(super) fn recover_ready(
     let suite = event.event_id.digest_suite_code().digest_suite();
     event.verify_event_id_matches_content_with_digest_suite(suite)?;
     event.verify_producer_proof_self_consistency(suite)?;
-    let (binding, (start, _, artifact, _)) = restore(outbox, intent)?;
+    let ((binding, start, _, artifact), ()) = load_intent(outbox, intent, verify_stream)?;
     let (transition, expected_artifact) = match artifact {
         CaptureBlobArtifact::Recording(a) => ("recording_transition", serde_json::json!(a)),
         CaptureBlobArtifact::Transcript(a) => ("transcript_transition", serde_json::json!(a)),
@@ -129,6 +129,55 @@ pub(super) fn restore(
     outbox: &std::path::Path,
     handle: &str,
 ) -> WorkerResult<(serde_json::Value, SealedCapture)> {
+    let ((saved, start, stop, artifact), data) =
+        load_intent(outbox, handle, |file, size, prefix, header, digest| {
+            let data = crate::Spool::read(file, size)?;
+            if sha256_hex_from_slices(&[prefix, header, &data]) != digest {
+                return Err("intent changed".into());
+            }
+            Ok(data)
+        })?;
+    Ok((saved, (start, stop, artifact, data)))
+}
+
+// A signed replay needs proof that the original intent is intact, but will
+// never upload its body. Keep the private spool only for unsigned recovery.
+fn verify_stream(
+    file: &mut std::fs::File,
+    mut size: usize,
+    prefix: &[u8],
+    header: &[u8],
+    digest: &str,
+) -> WorkerResult<()> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(prefix);
+    hash.update(header);
+    let mut buf = [0; 65536];
+    while size > 0 {
+        let n = size.min(buf.len());
+        file.read_exact(&mut buf[..n])?;
+        hash.update(&buf[..n]);
+        size -= n;
+    }
+    if hex::encode(hash.finalize()) != digest {
+        return Err("intent changed".into());
+    }
+    Ok(())
+}
+
+type IntentHeader = (
+    serde_json::Value,
+    CommittedEventFullView,
+    CommittedEventFullView,
+    CaptureBlobArtifact,
+);
+
+fn load_intent<T>(
+    outbox: &std::path::Path,
+    handle: &str,
+    read: impl FnOnce(&mut std::fs::File, usize, &[u8], &[u8], &str) -> WorkerResult<T>,
+) -> WorkerResult<(IntentHeader, T)> {
     if !valid_digest(handle) {
         return Err("invalid intent".into());
     }
@@ -149,20 +198,14 @@ pub(super) fn restore(
     }
     let mut header = vec![0; len];
     file.read_exact(&mut header)?;
-    let data = crate::Spool::read(&mut file, size - len - 4)?;
-    if sha256_hex_from_slices(&[&encoded, &header, &data]) != handle || file.read(&mut [0; 1])? != 0
-    {
+    let data = read(&mut file, size - len - 4, &encoded, &header, handle)?;
+    if file.read(&mut [0; 1])? != 0 {
         return Err("intent changed".into());
     }
-    let (saved, start, stop, artifact): (
-        serde_json::Value,
-        CommittedEventFullView,
-        CommittedEventFullView,
-        CaptureBlobArtifact,
-    ) = serde_json::from_slice(&header)?;
-    original(&start, EventKind::CallRecordingStart)?;
-    original(&stop, EventKind::CallState)?;
-    Ok((saved, (start, stop, artifact, data)))
+    let header: IntentHeader = serde_json::from_slice(&header)?;
+    original(&header.1, EventKind::CallRecordingStart)?;
+    original(&header.2, EventKind::CallState)?;
+    Ok((header, data))
 }
 
 pub(super) fn store(
@@ -246,6 +289,24 @@ fn persist_parts(outbox: &std::path::Path, name: &str, parts: &[&[u8]]) -> Worke
 #[cfg(test)]
 mod persistence_tests {
     use super::*;
+
+    #[test]
+    fn verify_stream_rejects_changed_and_truncated_bodies() {
+        use std::io::Seek;
+        let mut file = tempfile::tempfile().unwrap();
+        let body = vec![7u8; 65539];
+        let digest = sha256_hex_from_slices(&[b"size", b"header", &body]);
+        file.write_all(&body).unwrap();
+        file.rewind().unwrap();
+        verify_stream(&mut file, body.len(), b"size", b"header", &digest).unwrap();
+        file.rewind().unwrap();
+        file.write_all(b"x").unwrap();
+        file.rewind().unwrap();
+        assert!(verify_stream(&mut file, body.len(), b"size", b"header", &digest).is_err());
+        file.set_len(65536).unwrap();
+        file.rewind().unwrap();
+        assert!(verify_stream(&mut file, body.len(), b"size", b"header", &digest).is_err());
+    }
 
     #[test]
     fn interrupted_ready_publication() {

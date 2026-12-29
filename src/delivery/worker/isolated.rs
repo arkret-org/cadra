@@ -69,7 +69,13 @@ pub(super) fn receive(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     command.env("CADRA_DEDUP_DIR", dedup_directory()?);
-    for key in ["SystemRoot", "TEMP", "TMP", "TMPDIR"] {
+    for key in [
+        "SystemRoot",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "CADRA_DEDUP_MAX_BYTES",
+    ] {
         if let Some(path) = std::env::var_os(key) {
             command.env(key, path);
         }

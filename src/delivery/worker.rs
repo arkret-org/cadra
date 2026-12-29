@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 type WorkerResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 mod capture;
+mod control;
 mod deadline;
 use deadline::Deadline;
 use std::time::Duration;
@@ -117,6 +118,11 @@ fn read_control(input: &mut impl BufRead) -> WorkerResult<String> {
 use crate::handoff::verify_original_commit as original;
 
 pub async fn run() -> WorkerResult<()> {
+    if std::env::args().nth(1).as_deref() == Some("--compact-dedup") {
+        let count = crate::handoff::ledger::compact(&dedup_directory()?)?;
+        println!("CADRA_COMPACTED={count}");
+        return Ok(());
+    }
     let timer = Deadline::start();
     if std::env::args().nth(1).as_deref() == Some("--seal-track") {
         return isolated::seal(&timer);
@@ -139,8 +145,9 @@ pub async fn run() -> WorkerResult<()> {
         .transpose()?;
     let restored = if let Some(handle) = &resume {
         let restored = outbox::restore(&outbox, handle).map_err(|_| WorkerExitReason::Recovery)?;
-        let (_, (_, stop, _, _)) = &restored;
-        let end = stop.commit.committed_at + jiff::SignedDuration::from_secs(120);
+        let (_, (_, stop, artifact, _)) = &restored;
+        let end = delivery_end(stop.commit.committed_at, artifact);
+        check_times(stop.commit.committed_at, artifact, Timestamp::now())?;
         timer.until(end, Duration::from_secs(15))?;
         if outbox.join(format!("{handle}.ready")).try_exists()? {
             return Err(WorkerExitReason::Recovery.into());
@@ -178,6 +185,8 @@ pub async fn run() -> WorkerResult<()> {
     if read_control(&mut input)?.trim() != "go" {
         return Err(WorkerExitReason::Control.into());
     }
+    // The one-byte reader cannot read past the registration newline.
+    let mut input = control::BufferedPipe::new(input.into_inner());
     let limits = Limits::load()?;
     let binding = serde_json::json!({
         "max_bytes":limits.bytes, "max_duration_ms":limits.duration_ms,
@@ -217,14 +226,7 @@ pub async fn run() -> WorkerResult<()> {
         sealed
     };
     validate_segment(&start, &stop, &artifact, &ciphertext, &source, limits)?;
-    let mut until = stop.commit.committed_at + jiff::SignedDuration::from_secs(120);
-    let retention = match &artifact {
-        CaptureBlobArtifact::Recording(a) => &a.retention,
-        CaptureBlobArtifact::Transcript(a) => &a.retention,
-    };
-    if let Some(expiry) = retention.retention_expires_at {
-        until = until.min(expiry);
-    }
+    let until = delivery_end(stop.commit.committed_at, &artifact);
     timer.until(until, Duration::from_secs(120))?;
     let blob = artifact.commitment().0.clone();
     let upload = CaptureBlobUpload::new(
@@ -238,9 +240,7 @@ pub async fn run() -> WorkerResult<()> {
         None => outbox::store(&outbox, binding, &start, &stop, &artifact, &ciphertext)?,
     };
     let _lock = outbox::claim(&outbox, &digest)?;
-    if arkret_canonical::Timestamp::now()
-        >= stop.commit.committed_at + jiff::SignedDuration::from_secs(120)
-    {
+    if Timestamp::now() >= until {
         return Err(WorkerExitReason::Expired.into());
     }
     let delivery = CaptureDelivery {
@@ -354,26 +354,48 @@ fn validate_segment(
     {
         return Err(WorkerExitReason::Authorization.into());
     }
-    let (expected_stop, created_at) = match (artifact, opening.capture_kind) {
-        (CaptureBlobArtifact::Recording(a), RecordingCaptureKind::Recording) => (
-            serde_json::json!({"call_id":opening.call_id,"recording_transition":{"recording_id":opening.recording_id,"from":"recording","to":"stopped"}}),
-            a.created_at,
-        ),
-        (CaptureBlobArtifact::Transcript(a), RecordingCaptureKind::Transcript) => (
-            serde_json::json!({"call_id":opening.call_id,"transcript_transition":{"recording_id":opening.recording_id,"from":"transcribing","to":"stopped"}}),
-            a.created_at,
-        ),
+    let expected_stop = match (artifact, opening.capture_kind) {
+        (CaptureBlobArtifact::Recording(_), RecordingCaptureKind::Recording) => {
+            serde_json::json!({"call_id":opening.call_id,"recording_transition":{"recording_id":opening.recording_id,"from":"recording","to":"stopped"}})
+        }
+        (CaptureBlobArtifact::Transcript(_), RecordingCaptureKind::Transcript) => {
+            serde_json::json!({"call_id":opening.call_id,"transcript_transition":{"recording_id":opening.recording_id,"from":"transcribing","to":"stopped"}})
+        }
         _ => return Err("capture purpose changed".into()),
     };
-    let now = arkret_canonical::Timestamp::now();
+    check_times(stop.commit.committed_at, artifact, Timestamp::now())?;
     if stop.commit.validate_successor_of(&start.commit).is_err()
-        || !arkret_wire::ProtocolTimeToleranceScenario::CaptureEvent
-            .accepts_at(stop.commit.committed_at, now)
-        || now >= stop.commit.committed_at + jiff::SignedDuration::from_secs(120)
-        || !arkret_wire::ProtocolTimeToleranceScenario::CaptureEvent.accepts_at(created_at, now)
         || serde_json::json!(stop.event.payload) != expected_stop
     {
         return Err(WorkerExitReason::Stop.into());
+    }
+    Ok(())
+}
+
+fn delivery_end(stop: Timestamp, artifact: &CaptureBlobArtifact) -> Timestamp {
+    let expiry = match artifact {
+        CaptureBlobArtifact::Recording(a) => a.retention.retention_expires_at,
+        CaptureBlobArtifact::Transcript(a) => a.retention.retention_expires_at,
+    };
+    let end = stop + jiff::SignedDuration::from_secs(120);
+    expiry.map_or(end, |at| end.min(at))
+}
+
+fn check_times(
+    stop: Timestamp,
+    artifact: &CaptureBlobArtifact,
+    now: Timestamp,
+) -> WorkerResult<()> {
+    let created = match artifact {
+        CaptureBlobArtifact::Recording(a) => a.created_at,
+        CaptureBlobArtifact::Transcript(a) => a.created_at,
+    };
+    let rule = arkret_wire::ProtocolTimeToleranceScenario::CaptureEvent;
+    if now >= delivery_end(stop, artifact)
+        || !rule.accepts_at(stop, now)
+        || !rule.accepts_at(created, now)
+    {
+        return Err(WorkerExitReason::Expired.into());
     }
     Ok(())
 }

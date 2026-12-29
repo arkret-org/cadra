@@ -5,6 +5,10 @@ import contextlib
 import io
 import json
 import sys
+import ssl
+import subprocess
+import tempfile
+from pathlib import Path
 import types
 import unittest
 from unittest.mock import patch
@@ -16,7 +20,7 @@ else:
 
 
 class ShutdownTests(unittest.IsolatedAsyncioTestCase):
-    async def run_worker(self, *, cleanup=1.5, failure=False, denied=None):
+    async def run_worker(self, *, cleanup=1.5, failure=False, denied=None, burst=False, malformed=False, withdraw=False):
         def encode(value):
             return base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b"=").decode()
 
@@ -45,9 +49,16 @@ class ShutdownTests(unittest.IsolatedAsyncioTestCase):
 
         async def stream(track, **kwargs):
             self.assertEqual(kwargs["frame_size_ms"], 100)
-            for _ in range(300):
+            self.assertEqual(kwargs["capacity"], 0)
+            for i in range(300):
+                if withdraw and i == 3:
+                    events["track_unsubscribed"](ns(sid="sid"), ns(sid="sid", kind=1), ns(identity="sender"))
+                    return
+                if not burst:
+                    await asyncio.sleep(0)
                 clock.now += .1
-                yield ns(frame=ns(data=memoryview(b"x" * 9600)))
+                yield ns(frame=ns(data=memoryview(b"x" * (9598 if malformed else 9600)),
+                                  sample_rate=48000, num_channels=1, samples_per_channel=4800))
 
         room.connect, room.disconnect = connect, disconnect
         disposed = []
@@ -74,7 +85,7 @@ class ShutdownTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 self.assertEqual(len(disposed), 1)
                 data = output.buffer.getvalue()
-                if failure or cleanup >= 12 or denied is not None:
+                if failure or cleanup >= 12 or denied is not None or burst or malformed or withdraw:
                     self.assertNotIn(b"PCM_BYTES=", data)
         self.assertAlmostEqual(disposed[0], 133)
         return data
@@ -84,6 +95,16 @@ class ShutdownTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(requests.splitlines()), 302)
         self.assertEqual(json.loads(requests.splitlines()[-1])[-2:], [301, 1440000])
         self.assertEqual(audio, b"x" * 2880000)
+
+    async def test_overflow_or_truncated_frame_releases_no_audio(self):
+        with self.assertRaises(livekit_audio.AudioOverflow):
+            await self.run_worker(burst=True)
+        with self.assertRaises(PermissionError):
+            await self.run_worker(malformed=True)
+
+    async def test_withdrawal_is_distinct_from_queue_overflow(self):
+        with self.assertRaises(livekit_audio.SelectedTrackLost):
+            await self.run_worker(withdraw=True)
 
     async def test_native_failure_suppresses_audio(self):
         with self.assertRaises(RuntimeError):
@@ -97,6 +118,61 @@ class ShutdownTests(unittest.IsolatedAsyncioTestCase):
         for denied in (1, 301):
             with self.assertRaises(PermissionError):
                 await self.run_worker(denied=denied)
+
+    async def test_tls_bridge_retains_sni_host_and_rejects_redirects(self):
+        with tempfile.TemporaryDirectory() as directory:
+            key = Path(directory) / "key.pem"
+            cert = Path(directory) / "cert.pem"
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                            "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=sfu.example",
+                            "-addext", "subjectAltName=DNS:sfu.example"],
+                           stderr=subprocess.DEVNULL, check=True)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(cert, key)
+            names, requests = [], []
+
+            def sni(sock, name, context):
+                names.append(name)
+
+            ctx.set_servername_callback(sni)
+
+            async def respond(reader, writer):
+                try:
+                    requests.append(await reader.readuntil(b"\r\n\r\n"))
+                    if len(requests) == 1:
+                        writer.write(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n")
+                        await writer.drain()
+                        writer.write(await reader.readexactly(4))
+                    else:
+                        writer.write(b"HTTP/1.1 302 Found\r\nLocation: http://localhost\r\n\r\n")
+                    await writer.drain()
+                finally:
+                    writer.close()
+
+            async with await asyncio.start_server(respond, "127.0.0.1", 0, ssl=ctx) as server:
+                port = server.sockets[0].getsockname()[1]
+                trust = ssl.create_default_context(cafile=str(cert))
+                with (patch.object(livekit_audio, "endpoint", return_value=f"wss://127.0.0.1:{port}"),
+                      patch.object(ssl, "create_default_context", return_value=trust)):
+                    for redirect in (False, True):
+                        async with asyncio.timeout(8), livekit_audio.signalling(
+                                "wss://sfu.example:7443", "real.token.signature") as (target, ticket):
+                            self.assertNotEqual(ticket, "real.token.signature")
+                            reader, writer = await asyncio.open_connection("127.0.0.1", int(target.rsplit(":",1)[1]))
+                            writer.write(f"GET /rtc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {ticket}\r\nUpgrade: websocket\r\n\r\n".encode())
+                            await writer.drain()
+                            if redirect:
+                                self.assertEqual(await reader.read(), b"")
+                            else:
+                                self.assertIn(b"101", await reader.readuntil(b"\r\n\r\n"))
+                                writer.write(b"ping")
+                                await writer.drain()
+                                self.assertEqual(await reader.readexactly(4), b"ping")
+                            writer.close()
+                            await writer.wait_closed()
+                self.assertEqual(names, ["sfu.example"] * 2)
+                self.assertIn(b"Host: sfu.example:7443", requests[0])
+                self.assertIn(b"Bearer real.token.signature", requests[0])
 
     async def test_mixed_dns_and_pin(self):
         loop = asyncio.get_running_loop()

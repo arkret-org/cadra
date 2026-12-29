@@ -90,3 +90,45 @@ fn supervisor_reaps_stalled_job_and_releases_lock() {
         .unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn offline_compaction_stops_at_limit_and_can_resume_without_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    for i in 0..96u8 {
+        std::fs::write(dir.path().join(format!("{i:064x}.dedup")), [i; 32]).unwrap();
+    }
+    let run = |limit: u64| {
+        Command::new(env!("CARGO_BIN_EXE_cadra"))
+            .arg("--compact-dedup")
+            .env_remove("CADRA_JOB")
+            .env_remove("CADRA_OUTBOX")
+            .env("CADRA_DEDUP_DIR", dir.path())
+            .env("CADRA_DEDUP_MAX_BYTES", limit.to_string())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    assert!(!run(12288).status.success());
+    let remaining = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|p| p.path().extension().is_some_and(|s| s == "dedup"))
+        .count();
+    assert!((1..96).contains(&remaining));
+    let retry = run(1048576);
+    assert!(retry.status.success());
+    assert_eq!(
+        String::from_utf8(retry.stdout).unwrap().trim(),
+        format!("CADRA_COMPACTED={remaining}")
+    );
+    let db = rusqlite::Connection::open(dir.path().join("handoffs.sqlite3")).unwrap();
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM handoffs", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 96);
+}
