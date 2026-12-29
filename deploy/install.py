@@ -19,7 +19,9 @@ def main():
     dest.mkdir(mode=0o700, exist_ok=False)
     components = [(worker, "cadra.exe" if os.name == "nt" else "cadra"),
                   (root / "supervisor.py", "supervisor.py")]
-    if os.name != "nt":
+    if os.name == "nt":
+        components.append((root.parent / "recorder/windows_transcribe.ps1", "windows_transcribe.ps1"))
+    else:
         components.extend((root.parent / "recorder" / name, name)
                           for name in ("livekit_audio.py", "requirements-linux.txt"))
     for item, name in components:

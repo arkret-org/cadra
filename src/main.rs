@@ -13,7 +13,10 @@ async fn main() -> std::process::ExitCode {
                     eprintln!("Cadra upload transport failed timeout={timeout} connect={connect}");
                 }
                 Some(UploadError::Protocol(_)) => eprintln!("Cadra upload protocol error"),
-                None => eprintln!("Cadra refused or could not complete the recording"),
+                None => match error.downcast_ref::<cadra::delivery::worker::WorkerExitReason>() {
+                    Some(reason) => eprintln!("Cadra refused recording ({reason})"),
+                    None => eprintln!("Cadra refused or could not complete the recording"),
+                },
             }
             std::process::ExitCode::FAILURE
         }

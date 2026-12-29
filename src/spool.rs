@@ -14,7 +14,6 @@ fn io_error(_: std::io::Error) -> Error {
 }
 
 // Admission is advisory. Other writers may consume space before write_all.
-#[cfg(unix)]
 fn check_budget(available: u128, requested: usize) -> Result<()> {
     if available < requested as u128 {
         return Err(Error::Protocol(
@@ -33,9 +32,50 @@ pub(crate) fn check_space(file: &std::fs::File, requested: usize) -> Result<()> 
             requested,
         )?;
     }
-    #[cfg(not(unix))]
-    let _ = (file, requested);
+    #[cfg(windows)]
+    check_budget(windows_available(file)? as u128, requested)?;
+    #[cfg(not(any(unix, windows)))]
+    compile_error!("private spool requires filesystem space accounting");
     Ok(())
+}
+
+#[cfg(windows)]
+fn windows_available(file: &std::fs::File) -> Result<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetFinalPathNameByHandleW};
+    // Query the actual parent directory, including volumes mounted below a drive root.
+    let mut path = vec![0u16; 32768];
+    // SAFETY: the file is live, and the writable buffer has the indicated capacity.
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            path.as_mut_ptr(),
+            path.len() as u32,
+            0,
+        )
+    } as usize;
+    if len == 0 || len >= path.len() {
+        return Err(io_error(std::io::Error::last_os_error()));
+    }
+    let slash = path[..len]
+        .iter()
+        .rposition(|&c| c == b'\\' as u16)
+        .ok_or_else(|| Error::Protocol("missing spool directory".into()))?;
+    path[slash + 1] = 0;
+    let mut free = 0;
+    // SAFETY: path is NUL terminated and the optional totals are unused.
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io_error(std::io::Error::last_os_error()));
+    }
+    Ok(free)
 }
 
 impl Spool {
@@ -97,8 +137,10 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(unix)]
     fn insufficient_space_is_rejected_before_copying() {
+        let file = tempfile::tempfile().unwrap();
+        assert!(check_space(&file, 1).is_ok());
+        assert!(check_space(&file, usize::MAX).is_err());
         assert!(check_budget(4095, 4096).is_err());
         assert!(check_budget(4096, 4096).is_ok());
     }

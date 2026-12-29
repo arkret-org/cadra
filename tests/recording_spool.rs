@@ -106,7 +106,7 @@ fn upload_binds_the_original_service_and_reuses_frozen_bytes() {
     let first = upload.multipart().unwrap();
     let retry = upload.multipart().unwrap();
     assert_eq!(first.parts(), retry.parts());
-    assert!(std::ptr::eq(first.parts()[1], frozen.ciphertext()));
+    assert!(std::ptr::eq(first.parts()[1], frozen.ciphertext().as_ref()));
     let head = std::str::from_utf8(first.parts()[0]).unwrap();
     assert!(head.contains(stop.as_str()));
     assert!(head.contains(frozen.descriptor().blob_ref().as_str()));

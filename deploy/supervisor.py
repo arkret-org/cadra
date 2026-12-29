@@ -1,8 +1,11 @@
 """Cadra job owner. One private controller pipe, one job directory, one service identity."""
 import ctypes
 import os
+import io
 from pathlib import Path
 import secrets
+import signal
+import time
 import stat
 import struct
 import subprocess
@@ -90,6 +93,80 @@ def credential():
     return key
 
 
+def windows_job(child):
+    # Assign before injecting the seed, so no sealer can escape the job.
+    from ctypes import wintypes as w
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = w.HANDLE
+    handle = w.HANDLE(kernel.CreateJobObjectW(None, None))
+    require(handle.value)
+
+    class Limits(ctypes.Structure):
+        _fields_ = [("times", ctypes.c_int64 * 2), ("flags", w.DWORD),
+                    ("working_set", ctypes.c_size_t * 2), ("active", w.DWORD),
+                    ("affinity", ctypes.c_size_t), ("priority", w.DWORD), ("schedule", w.DWORD)]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [("basic", Limits), ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
+
+    limits = Extended()
+    limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    try:
+        require(kernel.SetInformationJobObject(handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)))
+        require(kernel.AssignProcessToJobObject(handle, w.HANDLE(int(child._handle))))
+        return handle
+    except BaseException:
+        kernel.CloseHandle(handle)
+        raise
+
+
+class JobWatch:
+    def __init__(self, child):
+        self.child = child
+        self.handle = windows_job(child) if os.name == "nt" else None
+        self.condition = threading.Condition()
+        self.end = time.monotonic() + 15
+        self.thread = threading.Thread(target=self.monitor, daemon=True)
+        self.thread.start()
+
+    def arm(self, milliseconds):
+        require(0 < milliseconds <= 120000)
+        with self.condition:
+            now = time.monotonic()
+            require(now < self.end)
+            self.end = now + milliseconds / 1000
+            self.condition.notify()
+
+    def monitor(self):
+        with self.condition:
+            while self.end is not None:
+                left = self.end - time.monotonic()
+                if left <= 0:
+                    try:
+                        self.terminate()
+                    finally:
+                        # stdout may be blocked behind an unresponsive controller.
+                        os._exit(124)
+                self.condition.wait(left)
+
+    def terminate(self):
+        if self.handle is not None:
+            ctypes.windll.kernel32.CloseHandle(self.handle)
+        else:
+            try:
+                os.killpg(self.child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        self.child.wait(timeout=2)
+
+    def close(self):
+        with self.condition:
+            self.end = None
+            self.condition.notify()
+        self.thread.join()
+        self.terminate()
+
+
 def run():
     os.umask(0o077)
     if sys.argv[1:] == ["--provision"]:
@@ -139,20 +216,24 @@ def run():
     def digest(value):
         require(len(value) == 64 and all(c in "0123456789abcdef" for c in value))
         return value
+    require(not ledger.is_symlink())
+    entries = list(outbox.iterdir())
+    require(all(p.suffix in (".intent", ".pending", ".ready") and not p.is_symlink()
+                and p.is_file() for p in entries))
     if ledger.exists():
         intent = digest(ledger.read_text("ascii"))
-        signed = outbox / (intent + ".signed")
-        if signed.exists():
-            # Do not load a key to return a previously signed original.
-            handle = digest(signed.read_text("ascii"))
-            subprocess.run([worker, handle], env=env, stdin=subprocess.DEVNULL, check=True)
+        require({p.name for p in entries if p.suffix == ".intent"} == {intent + ".intent"})
+        ready = [p.name for p in entries if p.suffix == ".ready"]
+        if ready:
+            require(ready == [intent + ".ready"])
+            subprocess.run([worker, intent], env=env, stdin=subprocess.DEVNULL,
+                           check=True, timeout=15)
             return
         env["CADRA_RESUME_INTENT"] = intent
-    elif any(outbox.iterdir()):
+    elif entries:
         # Publication precedes the controller acknowledgement. Recover only
         # the unique, completely linked intent. The worker verifies the digest,
         # renewed Stop and complete service binding before it may upload.
-        entries = list(outbox.iterdir())
         intents = [p for p in entries if p.suffix == ".intent"]
         require(len(intents) == 1 and all(p.suffix in (".intent", ".pending") for p in entries))
         require(not intents[0].is_symlink() and intents[0].is_file())
@@ -160,9 +241,19 @@ def run():
         env["CADRA_RESUME_INTENT"] = intent
     else:
         intent = None
-    env.update(CADRA_KEY_PIPE="1", CADRA_JOB=str(job))
+        dedup = Path(os.environ["CADRA_DEDUP_DIR"])
+        require(dedup.is_absolute() and dedup.is_dir() and not dedup.is_symlink())
+        require(not dedup.resolve().is_relative_to(job.resolve())
+                and not job.resolve().is_relative_to(dedup.resolve()))
+        env["CADRA_DEDUP_DIR"] = str(dedup)
+    env.update(CADRA_KEY_PIPE="1", CADRA_JOB=str(job), CADRA_SUPERVISED="1")
     with subprocess.Popen([worker], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          bufsize=0) as child:
+                          start_new_session=os.name != "nt", bufsize=0) as child:
+        try:
+            watch = JobWatch(child)
+        except BaseException:
+            child.kill()
+            raise
         def send(data):
             view = memoryview(data)
             while view:
@@ -184,13 +275,24 @@ def run():
             finally:
                 child.stdin.close()
         try:
-            key = credential()
-            try:
-                send(key)
-            finally:
-                key[:] = bytes(len(key))
-            threading.Thread(target=relay, daemon=True).start()
-            for line in child.stdout:
+            started = False
+            output = io.BufferedReader(child.stdout)
+            while line := output.readline(262208):
+                require(line.endswith(b"\n"))
+                if line.startswith(b"CADRA_TIMEOUT_MS="):
+                    watch.arm(int(line.split(b"=", 1)[1]))
+                    continue
+                if line.strip() == b"CADRA_KEY_REQUEST":
+                    require(not started)
+                    started = True
+                    key = credential()
+                    try:
+                        send(key)
+                    finally:
+                        key[:] = bytes(len(key))
+                    threading.Thread(target=relay, daemon=True).start()
+                    continue
+                require(started)
                 if line.startswith(b"CADRA_INTENT="):
                     current = digest(line.split(b"=", 1)[1].strip().decode("ascii"))
                     require(intent is None or intent == current)
@@ -200,8 +302,7 @@ def run():
                 sys.stdout.buffer.flush()
             require(child.wait(timeout=5) == 0)
         finally:
-            if child.poll() is None:
-                child.kill()
+            watch.close()
 
 
 if __name__ == "__main__":

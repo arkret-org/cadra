@@ -22,7 +22,7 @@ impl UploadRoute {
                         .pool_max_idle_per_host(0)
                         .redirect(reqwest::redirect::Policy::none())
                         .retry(reqwest::retry::never())
-                        .timeout(std::time::Duration::from_secs(15))
+                        .connect_timeout(std::time::Duration::from_secs(5))
                         .build()?,
                 ))
             }
@@ -37,13 +37,22 @@ impl UploadRoute {
         &self,
         delivery: &CaptureDelivery<'_>,
         upload: &CaptureBlobUpload<'_>,
+        ciphertext: &bytes::Bytes,
         method: &DidUrl,
         key: &SigningKey,
         stopped_at: Timestamp,
     ) -> WorkerResult<UploadedCapture> {
         match self {
             Self::Local(client) => {
-                let response = delivery.send_once(client, upload, method, key).await?;
+                let response = tokio::time::timeout(
+                    attempt_budget(stopped_at)?,
+                    delivery.send_once(client, upload, ciphertext, method, key),
+                )
+                .await
+                .map_err(|_| UploadError::Transport {
+                    timeout: true,
+                    connect: false,
+                })??;
                 Ok(UploadedCapture::new(
                     upload,
                     response,
@@ -73,6 +82,7 @@ impl UploadRoute {
                 Ok(delivery
                     .upload(
                         upload,
+                        ciphertext,
                         &route.projection,
                         &description,
                         stopped_at,

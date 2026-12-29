@@ -7,6 +7,9 @@ publish = false
 
 [dependencies]
 bytes = "1"
+futures-util = { version = "0.3", default-features = false }
+http-body = "1"
+http-body-util = "0.1"
 memmap2 = "0.9"
 tempfile = "3"
 sha2 = "0.11"
@@ -31,7 +34,10 @@ getrandom = "0.4"
 zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }

@@ -2,33 +2,122 @@ use arkret_canonical::canonical::sha256_hex_from_slices;
 
 use super::*;
 
-pub(super) fn recover_ready(outbox: &std::path::Path, expected: &str) -> WorkerResult<()> {
-    // A supervisor keeps the acknowledged digest in its private job record.
-    // Recovery never receives signing material or releases new media.
-    if expected.len() != 64 || !expected.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err("invalid recovery handle".into());
+pub(super) fn claim(outbox: &std::path::Path, digest: &str) -> WorkerResult<std::fs::File> {
+    // OS releases this lock on crash. Only one process can finalize an intent.
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(outbox.join(format!("{digest}.intent")))?;
+    lock.try_lock()?;
+    if outbox.join(format!("{digest}.ready")).try_exists()? {
+        return Err(WorkerExitReason::Recovery.into());
     }
-    let path = outbox.join(format!("{expected}.json"));
+    if let Some(job) = std::env::var_os("CADRA_JOB") {
+        let job = std::path::PathBuf::from(job);
+        if job.join("outbox") != outbox {
+            return Err("job outbox changed".into());
+        }
+        persist(&job, "intent", digest.as_bytes())?;
+    }
+    println!("CADRA_INTENT={digest}");
+    std::io::stdout().flush()?;
+    Ok(lock)
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+pub(super) fn publish_ready(
+    outbox: &std::path::Path,
+    intent: &str,
+    bytes: &[u8],
+) -> WorkerResult<String> {
+    if !valid_digest(intent) || bytes.len() > 262144 {
+        return Err(WorkerExitReason::Recovery.into());
+    }
+    let checksum = sha256_hex_from_slices(&[intent.as_bytes(), bytes]);
+    persist_parts(
+        outbox,
+        &format!("{intent}.ready"),
+        &[checksum.as_bytes(), bytes],
+    )?;
+    Ok(arkret_canonical::canonical::sha256_hex(bytes))
+}
+
+fn read_ready(outbox: &std::path::Path, intent: &str) -> WorkerResult<Vec<u8>> {
+    if !valid_digest(intent) {
+        return Err(WorkerExitReason::Recovery.into());
+    }
+    let path = outbox.join(format!("{intent}.ready"));
     if !path.symlink_metadata()?.is_file() {
-        return Err("invalid outbox entry".into());
+        return Err(WorkerExitReason::Recovery.into());
     }
-    let mut bytes = Vec::new();
+    let mut record = Vec::new();
     std::fs::File::open(path)?
-        .take(262145)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > 262144 || arkret_canonical::canonical::sha256_hex(&bytes) != expected {
-        return Err("wrong recovery handle".into());
+        .take(64 + 262145)
+        .read_to_end(&mut record)?;
+    if !(65..=64 + 262144).contains(&record.len()) {
+        return Err(WorkerExitReason::Recovery.into());
+    }
+    let bytes = record.split_off(64);
+    if sha256_hex_from_slices(&[intent.as_bytes(), &bytes]).as_bytes() != record
+        || bytes.contains(&b'\n')
+        || bytes.contains(&b'\r')
+    {
+        return Err(WorkerExitReason::Recovery.into());
+    }
+    Ok(bytes)
+}
+
+pub(super) fn recover_ready(
+    outbox: &std::path::Path,
+    intent: &str,
+    expected: Option<&str>,
+) -> WorkerResult<()> {
+    let bytes = read_ready(outbox, intent)?;
+    if expected.is_some_and(|hash| arkret_canonical::canonical::sha256_hex(&bytes) != hash) {
+        return Err(WorkerExitReason::Recovery.into());
     }
     let event: arkret_wire::Event = serde_json::from_slice(&bytes)?;
     let suite = event.event_id.digest_suite_code().digest_suite();
     event.verify_event_id_matches_content_with_digest_suite(suite)?;
     event.verify_producer_proof_self_consistency(suite)?;
+    let (binding, (start, _, artifact, _)) = restore(outbox, intent)?;
+    let (transition, expected_artifact) = match artifact {
+        CaptureBlobArtifact::Recording(a) => ("recording_transition", serde_json::json!(a)),
+        CaptureBlobArtifact::Transcript(a) => ("transcript_transition", serde_json::json!(a)),
+    };
+    let result = &event.payload[transition];
     if event.kind != EventKind::CallState
-        || !matches!((event.payload.get("recording_transition"),event.payload.get("transcript_transition")),
-            (Some(t),None)|(None,Some(t)) if t["to"]=="ready")
+        || event.scope_ref != start.event.scope_ref
+        || result["from"] != "stopped"
+        || result["to"] != "ready"
+        || result["expected_commit_id"] != start.commit.commit_id.as_str()
+        || result["capture_metadata"]["artifact"] != expected_artifact
+        || arkret_canonical::canonical_json_bytes(&event)? != bytes
     {
-        return Err("not Ready".into());
+        return Err(WorkerExitReason::Recovery.into());
     }
+    let public = binding["signing_public"]
+        .as_str()
+        .ok_or(WorkerExitReason::Recovery)?;
+    let envelope = arkret_signatures::EventProofBuilder::new().envelope_bytes(&event)?;
+    arkret_signatures::verify_ed25519_event_proof_with_digest_suite(
+        event
+            .producer_proof
+            .as_ref()
+            .ok_or(WorkerExitReason::Recovery)?,
+        &envelope,
+        &event.actor_id,
+        &arkret_signatures::PublicKeyMaterial::Ed25519Raw {
+            bytes: arkret_canonical::decode_ed25519_multibase(public)?.to_vec(),
+        },
+        suite,
+    )?;
     println!("CADRA_READY={}", std::str::from_utf8(&bytes)?);
     Ok(())
 }
@@ -39,10 +128,8 @@ const MAX_INTENT: usize = MAX_CIPHERTEXT + MAX_HEADER + 4;
 pub(super) fn restore(
     outbox: &std::path::Path,
     handle: &str,
-    binding: &serde_json::Value,
-    line: &str,
-) -> WorkerResult<SealedCapture> {
-    if handle.len() != 64 || !handle.bytes().all(|b| b.is_ascii_hexdigit()) {
+) -> WorkerResult<(serde_json::Value, SealedCapture)> {
+    if !valid_digest(handle) {
         return Err("invalid intent".into());
     }
     let path = outbox.join(format!("{handle}.intent"));
@@ -73,11 +160,9 @@ pub(super) fn restore(
         CommittedEventFullView,
         CaptureBlobArtifact,
     ) = serde_json::from_slice(&header)?;
-    if &saved != binding || serde_json::from_str::<StreamCommitId>(line)? != stop.commit.commit_id {
-        return Err("job changed".into());
-    }
     original(&start, EventKind::CallRecordingStart)?;
-    Ok((start, stop, artifact, data))
+    original(&stop, EventKind::CallState)?;
+    Ok((saved, (start, stop, artifact, data)))
 }
 
 pub(super) fn store(
@@ -124,6 +209,10 @@ fn persist_parts(outbox: &std::path::Path, name: &str, parts: &[&[u8]]) -> Worke
         .and_then(|()| parts.iter().try_for_each(|part| file.write_all(part)))
         .and_then(|()| file.sync_all());
     drop(file);
+    #[cfg(test)]
+    if written.is_ok() && std::env::var_os("CADRA_TEST_SYNCED_EXIT").is_some() {
+        std::process::exit(81);
+    }
     let published = written.and_then(|()| std::fs::hard_link(&pending, &target));
     let cleanup = std::fs::remove_file(&pending);
     match published {
@@ -156,7 +245,59 @@ fn persist_parts(outbox: &std::path::Path, name: &str, parts: &[&[u8]]) -> Worke
 
 #[cfg(test)]
 mod persistence_tests {
-    use super::persist;
+    use super::*;
+
+    #[test]
+    fn interrupted_ready_publication() {
+        const INTENT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        if let Some(path) = std::env::var_os("CADRA_TEST_PUBLICATION_DIRECTORY") {
+            publish_ready(std::path::Path::new(&path), INTENT, b"signed bytes").unwrap();
+            std::process::exit(82);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for synced in [true, false] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "delivery::worker::outbox::persistence_tests::interrupted_ready_publication",
+                ])
+                .env("CADRA_TEST_PUBLICATION_DIRECTORY", dir.path());
+            if synced {
+                child.env("CADRA_TEST_SYNCED_EXIT", "1");
+            }
+            assert_eq!(
+                child.status().unwrap().code(),
+                Some(if synced { 81 } else { 82 })
+            );
+            let recovered = read_ready(dir.path(), INTENT);
+            if synced {
+                assert!(recovered.is_err());
+            } else {
+                assert_eq!(recovered.unwrap(), b"signed bytes");
+                assert!(publish_ready(dir.path(), INTENT, b"new bytes").is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn ready_has_one_commit_point_and_is_bound_to_its_intent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let intent = "a".repeat(64);
+        let other = "b".repeat(64);
+        let target = path.join(format!("{intent}.ready"));
+        fs::write(path.join(format!("{intent}.ready.0.pending")), b"partial").unwrap();
+        assert!(read_ready(path, &intent).is_err());
+        let handle = publish_ready(path, &intent, b"original").unwrap();
+        assert_eq!(handle, arkret_canonical::canonical::sha256_hex(b"original"));
+        assert!(publish_ready(path, &intent, b"replacement").is_err());
+        assert_eq!(read_ready(path, &intent).unwrap(), b"original");
+        fs::copy(&target, path.join(format!("{other}.ready"))).unwrap();
+        assert!(read_ready(path, &other).is_err());
+        fs::write(&target, [0; 72]).unwrap();
+        assert!(read_ready(path, &intent).is_err());
+    }
     use std::fs;
 
     #[test]

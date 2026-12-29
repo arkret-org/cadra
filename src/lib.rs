@@ -106,7 +106,7 @@ impl FrozenRecording {
         )
     }
 
-    pub fn ciphertext(&self) -> &[u8] {
+    pub fn ciphertext(&self) -> &bytes::Bytes {
         &self.ciphertext
     }
 

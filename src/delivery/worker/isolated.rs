@@ -4,10 +4,10 @@
 use super::*;
 use std::process::{Command, Stdio};
 
-pub(super) async fn seal() -> WorkerResult<()> {
+pub(super) fn seal(timer: &Deadline) -> WorkerResult<()> {
     let source = DidCoreId::new(std::env::var("CADRA_PRODUCER")?)?;
     let recipient_key_id = DidUrl::new(std::env::var("CADRA_KEY_AGREEMENT_METHOD")?)?;
-    let dedup_dir = std::env::var_os("CADRA_DEDUP_DIR").map(std::path::PathBuf::from);
+    let dedup_dir = dedup_directory()?;
     let mut input = std::io::stdin().lock();
     let mut hpke_private = Zeroizing::new([0_u8; 32]);
     input.read_exact(&mut *hpke_private)?;
@@ -23,10 +23,10 @@ pub(super) async fn seal() -> WorkerResult<()> {
         &source,
         &recipient_key_id,
         &hpke_private,
-        dedup_dir.as_deref(),
+        &dedup_dir,
+        timer,
         Limits::load()?,
-    )
-    .await?;
+    )?;
     drop(hpke_private);
     let header = arkret_canonical::canonical_json_bytes(&(start, stop, artifact))?;
     if header.len() > 1024 * 1024 {
@@ -53,7 +53,7 @@ pub(super) fn receive(
     source: &DidCoreId,
     recipient_key_id: &DidUrl,
     hpke_private: Zeroizing<[u8; 32]>,
-    dedup_dir: Option<&std::path::Path>,
+    timer: &Deadline,
     limits: Limits,
 ) -> WorkerResult<Option<SealedCapture>> {
     let mut command = Command::new(std::env::current_exe()?);
@@ -68,9 +68,7 @@ pub(super) fn receive(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    if let Some(dir) = dedup_dir {
-        command.env("CADRA_DEDUP_DIR", dir);
-    }
+    command.env("CADRA_DEDUP_DIR", dedup_directory()?);
     for key in ["SystemRoot", "TEMP", "TMP", "TMPDIR"] {
         if let Some(path) = std::env::var_os(key) {
             command.env(key, path);
@@ -83,6 +81,7 @@ pub(super) fn receive(
     child_stdin.flush()?;
     drop(hpke_private);
 
+    timer.arm(Duration::from_secs(15))?;
     println!("CADRA_WAITING");
     std::io::stdout().flush()?;
 
@@ -97,20 +96,26 @@ pub(super) fn receive(
         return Ok(None);
     }
 
-    let parsed: serde_json::Value = serde_json::from_str(&line)?;
-    let length = parsed
-        .as_array()
-        .and_then(|items| items.get(6))
-        .and_then(serde_json::Value::as_u64)
-        .ok_or("invalid capture header frame")?;
-    let length = usize::try_from(length)?;
-    if !(1..=limits.bytes).contains(&length) {
-        return Err("capture length out of bounds".into());
-    }
-
+    let header = capture::CaptureControlHeader::parse(&line, limits)?;
+    timer.until(
+        header.delivery_deadline.min(header.media_deadline),
+        Duration::from_secs(15),
+    )?;
     let handoff_line = read_control(input)?;
     child_stdin.write_all(handoff_line.as_bytes())?;
     child_stdin.flush()?;
+    if read_control(&mut output)?.trim() != "CADRA_ADMITTED" {
+        return Err(WorkerExitReason::Authorization.into());
+    }
+    timer.until(header.media_deadline, header.budget())?;
+    println!("CADRA_ADMITTED");
+    std::io::stdout().flush()?;
+    let frame = read_control(input)?;
+    if frame.trim() == "abort" {
+        return Ok(None);
+    }
+    let length = capture::media_length(&frame, limits)?;
+    child_stdin.write_all(frame.as_bytes())?;
 
     let mut remaining = length;
     let mut buf = Zeroizing::new(vec![0_u8; 64 * 1024]);
@@ -128,6 +133,7 @@ pub(super) fn receive(
         "CADRA_SEALED" => {}
         _ => return Err("unexpected sealer response".into()),
     }
+    timer.arm(Duration::from_secs(15))?;
     println!("CADRA_SEALED");
     std::io::stdout().flush()?;
 

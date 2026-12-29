@@ -6,36 +6,66 @@ enum Frozen {
     Audio(crate::FrozenRecording),
     Text(TranscriptStreamOutput, bytes::Bytes),
 }
-pub(super) async fn capture(
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CaptureControlHeader {
+    start: CommittedEventFullView,
+    policy: CommittedEventFullView,
+    mls_state: CommittedEventFullView,
+    sender_public_key_multibase: String,
+    pub delivery_deadline: Timestamp,
+    pub media_deadline: Timestamp,
+    pub duration_ms: u64,
+    selection: [String; 3],
+}
+
+impl CaptureControlHeader {
+    pub fn parse(line: &str, limits: Limits) -> WorkerResult<Self> {
+        if !line.trim_start().starts_with('{') {
+            return Err(WorkerExitReason::Control.into());
+        }
+        let header: Self = serde_json::from_str(line).map_err(|_| WorkerExitReason::Control)?;
+        if !(1..=limits.duration_ms).contains(&header.duration_ms) {
+            return Err(WorkerExitReason::Control.into());
+        }
+        Ok(header)
+    }
+
+    pub fn budget(&self) -> Duration {
+        Duration::from_millis(self.duration_ms + 15000)
+    }
+}
+
+pub(super) fn media_length(line: &str, limits: Limits) -> WorkerResult<usize> {
+    let length = serde_json::from_str(line).map_err(|_| WorkerExitReason::Control)?;
+    if !(1..=limits.bytes).contains(&length) {
+        return Err(WorkerExitReason::Control.into());
+    }
+    Ok(length)
+}
+
+pub(super) fn capture(
     input: &mut impl BufRead,
     line: &str,
     source: &DidCoreId,
     recipient_key_id: &DidUrl,
     hpke_private: &[u8; 32],
-    dedup_dir: Option<&std::path::Path>,
+    dedup_dir: &std::path::Path,
+    timer: &Deadline,
     limits: Limits,
 ) -> WorkerResult<SealedCapture> {
-    let (
+    let header = CaptureControlHeader::parse(line, limits)?;
+    let budget = header.budget();
+    let CaptureControlHeader {
         start,
         policy,
         mls_state,
         sender_public_key_multibase,
-        context,
-        deadline,
-        length,
+        delivery_deadline,
+        media_deadline: deadline,
         duration_ms,
         selection,
-    ): (
-        CommittedEventFullView,
-        CommittedEventFullView,
-        CommittedEventFullView,
-        String,
-        serde_json::Value,
-        Timestamp,
-        usize,
-        u64,
-        [String; 3],
-    ) = serde_json::from_str(line)?;
+    } = header;
     if selection
         .iter()
         .any(|id| id.trim().is_empty() || id.len() > 4096 || id.chars().any(char::is_control))
@@ -51,11 +81,9 @@ pub(super) async fn capture(
             != (CaptureProducer::MediaService {
                 service_id: source.clone(),
             })
-        || !(1..=limits.bytes).contains(&length)
-        || !(1..=limits.duration_ms).contains(&duration_ms)
         || !arkret_wire::ProtocolTimeToleranceScenario::CaptureStart.accepts_window(
             start.commit.committed_at,
-            deadline,
+            delivery_deadline,
             Timestamp::now(),
         )
     {
@@ -70,15 +98,7 @@ pub(super) async fn capture(
         &policy,
         &mls_state,
     )?;
-    // A controller can disappear during a blocking pipe read. End this
-    // single-purpose process at the lease boundary even without another frame.
-    let until = std::time::Duration::try_from(deadline - Timestamp::now())?;
-    let (sealed, watch) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        if watch.recv_timeout(until).is_err() {
-            std::process::exit(1)
-        }
-    });
+    timer.until(delivery_deadline.min(deadline), Duration::from_secs(15))?;
     let grant = GrantId::new(
         start
             .event
@@ -96,12 +116,22 @@ pub(super) async fn capture(
         &sender_public_key_multibase,
         hpke_private,
         start.commit.committed_at,
-        deadline,
+        delivery_deadline,
         arkret_canonical::Timestamp::now(),
         &mut dedup,
     )?;
-    if arkret_canonical::Timestamp::now() >= deadline {
-        return Err("capture expired".into());
+    let now = Timestamp::now();
+    if now >= delivery_deadline
+        || now + jiff::SignedDuration::from_millis(duration_ms as i64) >= deadline
+    {
+        return Err(WorkerExitReason::Expired.into());
+    }
+    timer.until(deadline, budget)?;
+    println!("CADRA_ADMITTED");
+    std::io::stdout().flush()?;
+    let length = media_length(&read_control(input)?, limits)?;
+    if Timestamp::now() >= deadline {
+        return Err(WorkerExitReason::Expired.into());
     }
     let expected = CaptureOrigin::MediaService {
         media_service_id: source.clone(),
@@ -109,15 +139,13 @@ pub(super) async fn capture(
     };
     let frozen = match opening.capture_kind {
         RecordingCaptureKind::Recording => {
-            let context: CallRecordingEncryptionContext = serde_json::from_value(context)?;
-            if context.scope_ref != start.event.scope_ref
-                || context.call_id != opening.call_id
-                || context.recording_id != opening.recording_id
-                || context.recording_start_event_id != start.event.event_id
-                || context.origin != expected
-            {
-                return Err("invalid recording source".into());
-            }
+            let context = CallRecordingEncryptionContext {
+                scope_ref: start.event.scope_ref.clone(),
+                call_id: opening.call_id.clone(),
+                recording_id: opening.recording_id.clone(),
+                recording_start_event_id: start.event.event_id.clone(),
+                origin: expected,
+            };
             let encoder = RecordingStreamEncoder::fresh(
                 *segment,
                 context.clone(),
@@ -160,15 +188,13 @@ pub(super) async fn capture(
         RecordingCaptureKind::Transcript => {
             // Only the supervised pipe may supply the final UTF-8 text of the
             // authorized track. Keep both the input and DEK off the spool.
-            let context: CallTranscriptEncryptionContext = serde_json::from_value(context)?;
-            if context.scope_ref != start.event.scope_ref
-                || context.call_id != opening.call_id
-                || context.recording_id != opening.recording_id
-                || context.transcript_start_event_id != start.event.event_id
-                || context.origin != expected
-            {
-                return Err("invalid transcript source".into());
-            }
+            let context = CallTranscriptEncryptionContext {
+                scope_ref: start.event.scope_ref.clone(),
+                call_id: opening.call_id.clone(),
+                recording_id: opening.recording_id.clone(),
+                transcript_start_event_id: start.event.event_id.clone(),
+                origin: expected,
+            };
             let mut encoder = TranscriptStreamEncoder::fresh(
                 *segment,
                 context,
@@ -222,7 +248,7 @@ pub(super) async fn capture(
     if arkret_canonical::Timestamp::now() >= deadline {
         return Err("capture expired".into());
     }
-    sealed.send(())?;
+    timer.arm(Duration::from_secs(15))?;
     println!("CADRA_SEALED");
     std::io::stdout().flush()?;
     let stop: CommittedEventFullView = serde_json::from_str(&read_control(input)?)?;

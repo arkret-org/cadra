@@ -15,10 +15,57 @@ use zeroize::Zeroizing;
 type WorkerResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 mod capture;
+mod deadline;
+use deadline::Deadline;
+use std::time::Duration;
+
+#[derive(Debug)]
+pub enum WorkerExitReason {
+    Configuration,
+    Control,
+    Expired,
+    Authorization,
+    Recovery,
+    Stop,
+}
+impl std::fmt::Display for WorkerExitReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for WorkerExitReason {}
+
+fn dedup_directory() -> WorkerResult<std::path::PathBuf> {
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("CADRA_DEDUP_DIR").ok_or(WorkerExitReason::Configuration)?,
+    );
+    if !dir.is_absolute() || !dir.symlink_metadata()?.is_dir() {
+        return Err(WorkerExitReason::Configuration.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let info = dir.metadata()?;
+        if info.mode() & 0o077 != 0 || info.uid() != rustix::process::geteuid().as_raw() {
+            return Err(WorkerExitReason::Configuration.into());
+        }
+    }
+    let path = dir.canonicalize()?;
+    for name in ["CADRA_OUTBOX", "CADRA_JOB"] {
+        if let Some(root) = std::env::var_os(name) {
+            let root = std::fs::canonicalize(root)?;
+            if path.starts_with(&root) || root.starts_with(&path) {
+                return Err(WorkerExitReason::Configuration.into());
+            }
+        }
+    }
+    Ok(path)
+}
+
 mod isolated;
 mod outbox;
 mod route;
-use outbox::{persist, recover_ready};
+use outbox::recover_ready;
 // Local resource limits only tighten the supervisor's authorization cut.
 const MAX_CAPTURE: usize = 16 * 1024 * 1024;
 const ENCODING_BUDGET: usize = 64 * 1024;
@@ -62,85 +109,60 @@ fn read_control(input: &mut impl BufRead) -> WorkerResult<String> {
     let mut line = String::new();
     input.take(262144).read_line(&mut line)?;
     if !line.ends_with('\n') {
-        return Err("truncated control".into());
+        return Err(WorkerExitReason::Control.into());
     }
     Ok(line)
 }
 
-fn original(row: &CommittedEventFullView, kind: EventKind) -> WorkerResult<()> {
-    row.validate_shape()?;
-    row.commit.validate_content_address()?;
-    row.event
-        .verify_event_id_matches_content_with_digest_suite(
-            row.event.event_id.digest_suite_code().digest_suite(),
-        )?;
-    if row.commit.event_ref != row.event.event_id || row.event.kind != kind {
-        return Err("wrong original".into());
-    }
-    Ok(())
-}
+use crate::handoff::verify_original_commit as original;
 
 pub async fn run() -> WorkerResult<()> {
+    let timer = Deadline::start();
     if std::env::args().nth(1).as_deref() == Some("--seal-track") {
-        return isolated::seal().await;
+        return isolated::seal(&timer);
     }
-    let env = std::env::var;
+    let env = |name: &str| std::env::var(name).map_err(|_| WorkerExitReason::Configuration);
     let outbox = std::path::PathBuf::from(env("CADRA_OUTBOX")?);
     if !outbox.is_absolute() || !outbox.is_dir() {
         return Err("private outbox required".into());
     }
-    if let Some(expected) = std::env::args().nth(1) {
-        return recover_ready(&outbox, &expected);
+    if let Some(intent) = std::env::args().nth(1) {
+        return recover_ready(&outbox, &intent, std::env::args().nth(2).as_deref())
+            .map_err(|_| WorkerExitReason::Recovery.into());
     }
-    let base = Url::parse(&env("CADRA_STATION")?)?;
-    if base.scheme() != "https"
-        || !base.username().is_empty()
-        || base.password().is_some()
-        || base.path() != "/"
-        || base.query().is_some()
-        || base.fragment().is_some()
-    {
-        return Err("expected HTTPS Station origin".into());
-    }
-    let endpoint = base.join(
-        ServiceOperationId::EdgeCaptureBlobCommandUploadV1
-            .descriptor()
-            .http_path,
-    )?;
-    let method = DidUrl::new(env("CADRA_SIGNING_METHOD")?)?;
-    let (controller, fragment) = method
-        .as_str()
-        .split_once('#')
-        .ok_or("missing signing method fragment")?;
-    if fragment.is_empty() || fragment.contains('#') {
-        return Err("invalid signing method fragment".into());
-    }
-    let did = arkret_wire::Did::new(controller.to_owned())?;
-    let source = arkret_wire::project_did_to_core_id(&did)?;
-    let destination = DidCoreId::new(env("CADRA_DESTINATION")?)?;
-    let domain = env("CADRA_DOMAIN")?;
-    let route = route::UploadRoute::load(&base)?;
-    let mut seed = Zeroizing::new([0; 32]);
-    // Duplicate the raw pipe and cap read-ahead at one byte across the
-    // registration boundary. The sealer inherits the original handle.
-    #[cfg(unix)]
-    let pipe = {
-        use std::os::fd::AsFd;
-        std::io::stdin().as_fd().try_clone_to_owned()?
+    let resume = std::env::var_os("CADRA_RESUME_INTENT")
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|_| WorkerExitReason::Configuration)
+        })
+        .transpose()?;
+    let restored = if let Some(handle) = &resume {
+        let restored = outbox::restore(&outbox, handle).map_err(|_| WorkerExitReason::Recovery)?;
+        let (_, (_, stop, _, _)) = &restored;
+        let end = stop.commit.committed_at + jiff::SignedDuration::from_secs(120);
+        timer.until(end, Duration::from_secs(15))?;
+        if outbox.join(format!("{handle}.ready")).try_exists()? {
+            return Err(WorkerExitReason::Recovery.into());
+        }
+        Some(restored)
+    } else {
+        dedup_directory()?;
+        None
     };
-    #[cfg(windows)]
-    let pipe = {
-        use std::os::windows::io::AsHandle;
-        std::io::stdin().as_handle().try_clone_to_owned()?
-    };
-    let mut input = std::io::BufReader::with_capacity(1, std::fs::File::from(pipe));
-    if std::env::var("CADRA_KEY_PIPE").as_deref() != Ok("1") {
-        return Err("service signing key pipe required".into());
+    let Station {
+        endpoint,
+        method,
+        source,
+        destination,
+        domain,
+        route,
+    } = Station::load().map_err(|_| WorkerExitReason::Configuration)?;
+    if std::env::var_os("CADRA_SUPERVISED").is_some() {
+        println!("CADRA_KEY_REQUEST");
+        std::io::stdout().flush()?;
     }
-    input.read_exact(&mut *seed)?;
-    let key = signing_key_from_seed(&seed);
-    let hpke_private = crate::handoff::derive_key_agreement_private_key(&seed)?;
-    drop(seed);
+    let (mut input, key, hpke_private) = read_keys()?;
     let key_agreement_method = crate::handoff::resolve_key_agreement_method(
         &method,
         std::env::var("CADRA_KEY_AGREEMENT_METHOD").ok().as_deref(),
@@ -154,30 +176,17 @@ pub async fn run() -> WorkerResult<()> {
     );
     std::io::stdout().flush()?;
     if read_control(&mut input)?.trim() != "go" {
-        return Err("not registered".into());
+        return Err(WorkerExitReason::Control.into());
     }
     let limits = Limits::load()?;
-    let binding = serde_json::json!([
-        limits.bytes,
-        limits.duration_ms,
-        method,
-        key_agreement_method,
-        endpoint.as_str(),
-        destination,
-        domain,
-        env("CADRA_FOCUS")?,
-        hpke_multibase,
-        arkret_canonical::ed25519_pubkey_to_did_key_multibase(key.verifying_key().as_bytes())
-    ]);
-    let dedup_dir = if let Some(job) = std::env::var_os("CADRA_JOB") {
-        let dir = std::path::PathBuf::from(job).join("dedup");
-        std::fs::create_dir_all(&dir)?;
-        Some(dir)
-    } else {
-        None
-    };
-    let resume = std::env::var("CADRA_RESUME_INTENT").ok();
-    let (start, stop, artifact, ciphertext) = if let Some(handle) = &resume {
+    let binding = serde_json::json!({
+        "max_bytes":limits.bytes, "max_duration_ms":limits.duration_ms,
+        "signing_method":method, "key_agreement_method":key_agreement_method,
+        "endpoint":endpoint.as_str(), "destination":destination, "domain":domain,
+        "focus":env("CADRA_FOCUS")?, "hpke_public":hpke_multibase,
+        "signing_public":arkret_canonical::ed25519_pubkey_to_did_key_multibase(key.verifying_key().as_bytes())
+    });
+    let (start, stop, artifact, ciphertext) = if let Some((saved, sealed)) = restored {
         drop(hpke_private);
         println!("CADRA_WAITING");
         std::io::stdout().flush()?;
@@ -185,7 +194,12 @@ pub async fn run() -> WorkerResult<()> {
         if line.trim() == "abort" {
             return Ok(());
         }
-        outbox::restore(&outbox, handle, &binding, &line)?
+        if saved != binding
+            || serde_json::from_str::<StreamCommitId>(&line)? != sealed.1.commit.commit_id
+        {
+            return Err(WorkerExitReason::Recovery.into());
+        }
+        sealed
     } else {
         // No speculative read of the next phase. Only the sealer receives the
         // domain-separated HPKE recipient key, handoff envelope, and track.
@@ -194,7 +208,7 @@ pub async fn run() -> WorkerResult<()> {
             &source,
             &key_agreement_method,
             hpke_private,
-            dedup_dir.as_deref(),
+            &timer,
             limits,
         )?
         else {
@@ -202,11 +216,103 @@ pub async fn run() -> WorkerResult<()> {
         };
         sealed
     };
-    original(&start, EventKind::CallRecordingStart)?;
+    validate_segment(&start, &stop, &artifact, &ciphertext, &source, limits)?;
+    let mut until = stop.commit.committed_at + jiff::SignedDuration::from_secs(120);
+    let retention = match &artifact {
+        CaptureBlobArtifact::Recording(a) => &a.retention,
+        CaptureBlobArtifact::Transcript(a) => &a.retention,
+    };
+    if let Some(expiry) = retention.retention_expires_at {
+        until = until.min(expiry);
+    }
+    timer.until(until, Duration::from_secs(120))?;
+    let blob = artifact.commitment().0.clone();
+    let upload = CaptureBlobUpload::new(
+        artifact.clone(),
+        stop.commit.commit_id.clone(),
+        &ciphertext,
+        &source,
+    )?;
+    let digest = match resume {
+        Some(handle) => handle,
+        None => outbox::store(&outbox, binding, &start, &stop, &artifact, &ciphertext)?,
+    };
+    let _lock = outbox::claim(&outbox, &digest)?;
+    if arkret_canonical::Timestamp::now()
+        >= stop.commit.committed_at + jiff::SignedDuration::from_secs(120)
+    {
+        return Err(WorkerExitReason::Expired.into());
+    }
+    let delivery = CaptureDelivery {
+        source: &source,
+        destination: &destination,
+        endpoint: &endpoint,
+        source_domain: &domain,
+        destination_domain: &domain,
+        idempotency_key: start.event.event_id.as_str(),
+    };
+    let send = async || {
+        route
+            .send(
+                &delivery,
+                &upload,
+                &ciphertext,
+                &method,
+                &key,
+                stop.commit.committed_at,
+            )
+            .await
+    };
+    let mut receipt = send().await?;
+    loop {
+        println!("CADRA_RECEIPT={}", &blob);
+        std::io::stdout().flush()?;
+        let (head, retry): (StreamCommitId, bool) =
+            serde_json::from_str(&read_control(&mut input)?)?;
+        if head != stop.commit.commit_id || Timestamp::now() >= until {
+            return Err(WorkerExitReason::Authorization.into());
+        }
+        if !retry {
+            break;
+        }
+        let next = send().await?;
+        if serde_json::json!(receipt.response()) != serde_json::json!(next.response()) {
+            return Err("receipt changed".into());
+        }
+        receipt = next;
+    }
+    let ready =
+        receipt.sign_capture_ready(&start.commit, &stop.commit, &key, |artifact, _, _| {
+            if artifact.commitment().0 != &blob {
+                return Err(WireError::Protocol("changed recording".into()));
+            }
+            Ok(())
+        })?;
+    let bytes = arkret_canonical::canonical_json_bytes(&ready.into_event())?;
+    let handle = outbox::publish_ready(&outbox, &digest, &bytes)?;
+    timer.arm(Duration::from_secs(15))?;
+    println!("CADRA_HANDLE={handle}");
+    println!("CADRA_READY={}", std::str::from_utf8(&bytes)?);
+    std::io::stdout().flush()?;
+    if read_control(&mut input)?.trim() != "complete" {
+        return Err(WorkerExitReason::Control.into());
+    }
+    Ok(())
+}
+
+fn validate_segment(
+    start: &CommittedEventFullView,
+    stop: &CommittedEventFullView,
+    artifact: &CaptureBlobArtifact,
+    ciphertext: &[u8],
+    source: &DidCoreId,
+    limits: Limits,
+) -> WorkerResult<()> {
+    original(start, EventKind::CallRecordingStart)?;
     let opening: CallRecordingStartPayload =
         serde_json::from_value(serde_json::json!(start.event.payload))?;
 
-    original(&stop, EventKind::CallState)?;
+    original(stop, EventKind::CallState)?;
     let grant = start
         .event
         .authorization_ref
@@ -214,9 +320,9 @@ pub async fn run() -> WorkerResult<()> {
         .ok_or("missing capture grant")?;
     let expected_origin = CaptureOrigin::MediaService {
         media_service_id: source.clone(),
-        focus_handle: env("CADRA_FOCUS")?,
+        focus_handle: std::env::var("CADRA_FOCUS")?,
     };
-    let (scope, origin, capability) = match &artifact {
+    let (scope, origin, capability) = match artifact {
         CaptureBlobArtifact::Recording(a) => {
             a.encryption
                 .validate_start_binding(&start.event.event_id, &opening)?;
@@ -246,9 +352,9 @@ pub async fn run() -> WorkerResult<()> {
         || stop.event.scope_ref != start.event.scope_ref
         || ciphertext.len() > limits.bytes + ENCODING_BUDGET
     {
-        return Err("capture authorization changed".into());
+        return Err(WorkerExitReason::Authorization.into());
     }
-    let (expected_stop, created_at) = match (&artifact, opening.capture_kind) {
+    let (expected_stop, created_at) = match (artifact, opening.capture_kind) {
         (CaptureBlobArtifact::Recording(a), RecordingCaptureKind::Recording) => (
             serde_json::json!({"call_id":opening.call_id,"recording_transition":{"recording_id":opening.recording_id,"from":"recording","to":"stopped"}}),
             a.created_at,
@@ -260,108 +366,94 @@ pub async fn run() -> WorkerResult<()> {
         _ => return Err("capture purpose changed".into()),
     };
     let now = arkret_canonical::Timestamp::now();
-    if stop.commit.stream_ref != start.commit.stream_ref
-        || stop.commit.previous_commit_ref.as_ref() != Some(&start.commit.commit_id)
-        || stop.commit.committed_at < start.commit.committed_at
+    if stop.commit.validate_successor_of(&start.commit).is_err()
         || !arkret_wire::ProtocolTimeToleranceScenario::CaptureEvent
             .accepts_at(stop.commit.committed_at, now)
         || now >= stop.commit.committed_at + jiff::SignedDuration::from_secs(120)
         || !arkret_wire::ProtocolTimeToleranceScenario::CaptureEvent.accepts_at(created_at, now)
         || serde_json::json!(stop.event.payload) != expected_stop
     {
-        return Err("stop cut changed".into());
-    }
-    let blob = artifact.commitment().0.clone();
-    let upload = CaptureBlobUpload::new(
-        artifact.clone(),
-        stop.commit.commit_id.clone(),
-        &ciphertext,
-        &source,
-    )?;
-    let (intent, _lock) = {
-        let digest = if let Some(handle) = resume {
-            handle
-        } else {
-            outbox::store(&outbox, binding, &start, &stop, &artifact, &ciphertext)?
-        };
-        // OS releases this lock on crash. Only one process can finalize an intent.
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(outbox.join(format!("{digest}.intent")))?;
-        lock.try_lock()?;
-        if outbox.join(format!("{digest}.signed")).try_exists()? {
-            return Err("already signed".into());
-        }
-        if let Some(job) = std::env::var_os("CADRA_JOB") {
-            let job = std::path::PathBuf::from(job);
-            if job.join("outbox") != outbox {
-                return Err("job outbox changed".into());
-            }
-            persist(&job, "intent", digest.as_bytes())?;
-        }
-        println!("CADRA_INTENT={digest}");
-        std::io::stdout().flush()?;
-        (digest, lock)
-    };
-    if arkret_canonical::Timestamp::now()
-        >= stop.commit.committed_at + jiff::SignedDuration::from_secs(120)
-    {
-        return Err("capture deadline elapsed".into());
-    }
-    let delivery = CaptureDelivery {
-        source: &source,
-        destination: &destination,
-        endpoint: &endpoint,
-        source_domain: &domain,
-        destination_domain: &domain,
-        idempotency_key: start.event.event_id.as_str(),
-    };
-    let send = async || {
-        route
-            .send(&delivery, &upload, &method, &key, stop.commit.committed_at)
-            .await
-    };
-    let mut receipt = send().await?;
-    loop {
-        println!("CADRA_RECEIPT={}", &blob);
-        std::io::stdout().flush()?;
-        let (head, retry): (StreamCommitId, bool) =
-            serde_json::from_str(&read_control(&mut input)?)?;
-        if head != stop.commit.commit_id
-            || arkret_canonical::Timestamp::now()
-                >= stop.commit.committed_at + jiff::SignedDuration::from_secs(120)
-        {
-            return Err("authorization changed".into());
-        }
-        if !retry {
-            break;
-        }
-        let next = send().await?;
-        if serde_json::json!(receipt.response()) != serde_json::json!(next.response()) {
-            return Err("receipt changed".into());
-        }
-        receipt = next;
-    }
-    let ready =
-        receipt.sign_capture_ready(&start.commit, &stop.commit, &key, |artifact, _, _| {
-            if artifact.commitment().0 != &blob {
-                return Err(WireError::Protocol("changed recording".into()));
-            }
-            Ok(())
-        })?;
-    let bytes = arkret_canonical::canonical_json_bytes(&ready.into_event())?;
-    if bytes.len() > 262144 {
-        return Err("oversized Ready".into());
-    }
-    let handle = arkret_canonical::canonical::sha256_hex(&bytes);
-    persist(&outbox, &format!("{handle}.json"), &bytes)?;
-    persist(&outbox, &format!("{intent}.signed"), handle.as_bytes())?;
-    println!("CADRA_HANDLE={handle}");
-    println!("CADRA_READY={}", std::str::from_utf8(&bytes)?);
-    std::io::stdout().flush()?;
-    if read_control(&mut input)?.trim() != "complete" {
-        return Err("delivery incomplete".into());
+        return Err(WorkerExitReason::Stop.into());
     }
     Ok(())
+}
+
+struct Station {
+    endpoint: Url,
+    method: DidUrl,
+    source: DidCoreId,
+    destination: DidCoreId,
+    domain: String,
+    route: route::UploadRoute,
+}
+
+impl Station {
+    fn load() -> WorkerResult<Self> {
+        let env = std::env::var;
+        let base = Url::parse(&env("CADRA_STATION")?)?;
+        if base.scheme() != "https"
+            || !base.username().is_empty()
+            || base.password().is_some()
+            || base.path() != "/"
+            || base.query().is_some()
+            || base.fragment().is_some()
+        {
+            return Err("expected HTTPS Station origin".into());
+        }
+        let endpoint = base.join(
+            ServiceOperationId::EdgeCaptureBlobCommandUploadV1
+                .descriptor()
+                .http_path,
+        )?;
+        let method = DidUrl::new(env("CADRA_SIGNING_METHOD")?)?;
+        let (controller, fragment) = method
+            .as_str()
+            .split_once('#')
+            .ok_or("missing signing method fragment")?;
+        if fragment.is_empty() || fragment.contains('#') {
+            return Err("invalid signing method fragment".into());
+        }
+        let did = arkret_wire::Did::new(controller.to_owned())?;
+        let source = arkret_wire::project_did_to_core_id(&did)?;
+        let destination = DidCoreId::new(env("CADRA_DESTINATION")?)?;
+        let domain = env("CADRA_DOMAIN")?;
+        let route = route::UploadRoute::load(&base)?;
+        Ok(Self {
+            endpoint,
+            method,
+            source,
+            destination,
+            domain,
+            route,
+        })
+    }
+}
+
+fn read_keys() -> WorkerResult<(
+    std::io::BufReader<std::fs::File>,
+    SigningKey,
+    Zeroizing<[u8; 32]>,
+)> {
+    let mut seed = Zeroizing::new([0; 32]);
+    // Duplicate the raw pipe and cap read-ahead at one byte across the
+    // registration boundary. The sealer gets its own anonymous pipe.
+    #[cfg(unix)]
+    let pipe = {
+        use std::os::fd::AsFd;
+        std::io::stdin().as_fd().try_clone_to_owned()?
+    };
+    #[cfg(windows)]
+    let pipe = {
+        use std::os::windows::io::AsHandle;
+        std::io::stdin().as_handle().try_clone_to_owned()?
+    };
+    let mut input = std::io::BufReader::with_capacity(1, std::fs::File::from(pipe));
+    if std::env::var("CADRA_KEY_PIPE").as_deref() != Ok("1") {
+        return Err("service signing key pipe required".into());
+    }
+    input.read_exact(&mut *seed)?;
+    let key = signing_key_from_seed(&seed);
+    let hpke_private = crate::handoff::derive_key_agreement_private_key(&seed)?;
+    drop(seed);
+    Ok((input, key, hpke_private))
 }

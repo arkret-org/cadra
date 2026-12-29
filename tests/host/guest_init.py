@@ -62,6 +62,8 @@ def main():
     job = Path("/job")
     if not job.exists():
         job.mkdir()
+        Path("/dedup").mkdir()
+        os.chown("/dedup", uid, uid)
         os.chown(job, uid, uid)
         Path("/seed").write_bytes(os.urandom(32))
         os.sync()
@@ -70,7 +72,7 @@ def main():
             raise RuntimeError("intent mismatch")
         if action == "start" and [p.name for p in (job / "outbox").iterdir()] != [expect + ".intent"]:
             raise RuntimeError("unexpected pre-sign state")
-    env.update(CADRA_JOB=str(job), CADRA_TRUST_ROOT="/ca.pem")
+    env.update(CADRA_JOB=str(job), CADRA_DEDUP_DIR="/dedup", CADRA_TRUST_ROOT="/ca.pem")
     if action == "start":
         credential = Path("/run/cadra.seed")
         credential.write_bytes(Path("/seed").read_bytes())

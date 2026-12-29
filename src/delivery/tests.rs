@@ -135,6 +135,7 @@ async fn signed_ciphertext_reaches_tls_peer_and_rejection_stays_a_failure() {
         .send_once(
             &client,
             &upload,
+            frozen.ciphertext(),
             &DidUrl::new("did:web:media.example#signing").unwrap(),
             &key,
         )

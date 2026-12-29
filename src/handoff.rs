@@ -4,7 +4,6 @@
 //! content-addressed originals. No unauthenticated AAD member is accepted from
 //! the sender, and raw DEK bytes are never persisted to disk.
 
-use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -90,7 +89,10 @@ pub fn resolve_key_agreement_method(
     Ok(candidate)
 }
 
-fn verify_original_commit(row: &CommittedEventFullView, expected_kind: EventKind) -> Result<()> {
+pub(crate) fn verify_original_commit(
+    row: &CommittedEventFullView,
+    expected_kind: EventKind,
+) -> Result<()> {
     row.validate_shape()
         .map_err(|e| Error::Protocol(e.to_string()))?;
     row.commit
@@ -438,29 +440,22 @@ struct DedupKey<'a> {
 /// Enforces `(call_id, capture_kind, recording_id, mls_epoch)` idempotency.
 /// Exact retries with identical `(binding, sender, expires_at, dek)` succeed;
 /// any divergent binding or DEK for the same 4-tuple is rejected.
-#[derive(Default)]
 pub struct CaptureHandoffDeduplicator {
-    entries: BTreeMap<String, [u8; 32]>,
-    dir: Option<PathBuf>,
+    dir: PathBuf,
 }
 
 impl CaptureHandoffDeduplicator {
-    pub fn with_directory(dir: Option<&Path>) -> Result<Self> {
-        if let Some(path) = dir {
-            if !path.is_absolute()
-                || !path.is_dir()
-                || path
-                    .symlink_metadata()
-                    .map_err(|e| Error::Protocol(e.to_string()))?
-                    .file_type()
-                    .is_symlink()
-            {
-                return Err(Error::Protocol("invalid capture dedup directory".into()));
-            }
+    pub fn with_directory(path: &Path) -> Result<Self> {
+        if !path.is_absolute()
+            || !path
+                .symlink_metadata()
+                .map_err(|e| Error::Protocol(e.to_string()))?
+                .is_dir()
+        {
+            return Err(Error::Protocol("invalid capture dedup directory".into()));
         }
         Ok(Self {
-            entries: BTreeMap::new(),
-            dir: dir.map(Path::to_path_buf),
+            dir: path.to_path_buf(),
         })
     }
 
@@ -496,21 +491,7 @@ impl CaptureHandoffDeduplicator {
         let mut commitment = [0_u8; 32];
         commitment.copy_from_slice(&hasher.finalize());
 
-        if let Some(existing) = self.entries.get(&slot) {
-            if existing != &commitment {
-                return Err(Error::Protocol(
-                    "conflicting capture DEK handoff for (call_id, capture_kind, recording_id, mls_epoch)"
-                        .into(),
-                ));
-            }
-            return Ok(());
-        }
-
-        if let Some(dir) = &self.dir {
-            persist_commitment(dir, &format!("{slot}.dedup"), &commitment)?;
-        }
-        self.entries.insert(slot, commitment);
-        Ok(())
+        persist_commitment(&self.dir, &format!("{slot}.dedup"), &commitment)
     }
 }
 
@@ -534,8 +515,21 @@ fn persist_commitment(dir: &Path, name: &str, commitment: &[u8; 32]) -> Result<(
     let published = written.and_then(|()| std::fs::hard_link(&pending, &target));
     let _ = std::fs::remove_file(&pending);
     match published {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            #[cfg(unix)]
+            std::fs::File::open(dir)
+                .and_then(|d| d.sync_all())
+                .map_err(|e| Error::Protocol(e.to_string()))?;
+            Ok(())
+        }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !target
+                .symlink_metadata()
+                .map_err(|e| Error::Protocol(e.to_string()))?
+                .is_file()
+            {
+                return Err(Error::Protocol("invalid capture dedup record".into()));
+            }
             let mut existing = [0_u8; 32];
             let mut reader =
                 std::fs::File::open(&target).map_err(|e| Error::Protocol(e.to_string()))?;
@@ -620,7 +614,7 @@ mod tests {
         assert_eq!(handoff.sealed_dek.len(), 107);
 
         let dir = tempfile::tempdir().unwrap();
-        let mut dedup = CaptureHandoffDeduplicator::with_directory(Some(dir.path())).unwrap();
+        let mut dedup = CaptureHandoffDeduplicator::with_directory(dir.path()).unwrap();
         assert!(
             handoff
                 .verify_and_open(
@@ -686,8 +680,7 @@ mod tests {
             &sender_signing,
         )
         .unwrap();
-        let mut restarted_dedup =
-            CaptureHandoffDeduplicator::with_directory(Some(dir.path())).unwrap();
+        let mut restarted_dedup = CaptureHandoffDeduplicator::with_directory(dir.path()).unwrap();
         assert_eq!(
             *retry
                 .verify_and_open(

@@ -122,7 +122,7 @@ async fn independent_coland_peer() {
         }
     }
     let err = delivery
-        .send_once(&client, &upload, &method, &key)
+        .send_once(&client, &upload, frozen.ciphertext(), &method, &key)
         .await
         .unwrap_err();
     println!("Re-signed frozen request: {err}");
@@ -238,7 +238,9 @@ async fn segment_peer(
     input.read_line(&mut handoff_line).unwrap();
     let handoff: crate::handoff::SignedCaptureDekHandoff =
         serde_json::from_str(&handoff_line).unwrap();
-    let mut dedup = crate::handoff::CaptureHandoffDeduplicator::with_directory(None).unwrap();
+    let ledger = tempfile::tempdir().unwrap();
+    let mut dedup =
+        crate::handoff::CaptureHandoffDeduplicator::with_directory(ledger.path()).unwrap();
     let segment = handoff
         .verify_and_open(
             &dek_binding,
@@ -383,11 +385,11 @@ async fn segment_peer(
         assert_eq!(&status, b"HTTP/1.1 403");
     } else {
         let first = delivery
-            .send_once(client, &upload, method, key)
+            .send_once(client, &upload, frozen.ciphertext(), method, key)
             .await
             .unwrap();
         let retry = delivery
-            .send_once(client, &upload, method, key)
+            .send_once(client, &upload, frozen.ciphertext(), method, key)
             .await
             .unwrap();
         assert_eq!(serde_json::json!(first), serde_json::json!(retry));
@@ -458,7 +460,7 @@ async fn segment_peer(
         );
     }
     let err = delivery
-        .send_once(client, &upload, method, key)
+        .send_once(client, &upload, frozen.ciphertext(), method, key)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("403"));

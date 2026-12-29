@@ -179,6 +179,7 @@ impl CaptureDelivery<'_> {
     pub async fn upload(
         &self,
         upload: &CaptureBlobUpload<'_>,
+        ciphertext: &bytes::Bytes,
         route: &arkret_models_identity::ServiceResolutionProjection,
         description: &arkret_models_discovery::ServiceDescribe,
         stopped_at: arkret_canonical::Timestamp,
@@ -210,35 +211,32 @@ impl CaptureDelivery<'_> {
         {
             return Err(WireError::Protocol("capture outside finalization window".into()).into());
         }
-        tokio::time::timeout(
-            std::time::Duration::try_from(remaining)
-                .map_err(|_| WireError::Protocol("capture time".into()))?,
-            async {
-                let guard = arkret_egress_reqwest::EgressGuard::public_https();
-                let locked = guard
-                    .lock_url_async(self.endpoint, op.as_str())
-                    .await
-                    .map_err(|_| WireError::Protocol("capture egress refused".into()))?;
-                let client = locked
-                    .apply_to_client_builder(
-                        guard.apply_to_client_builder(reqwest::Client::builder()),
-                    )
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .retry(reqwest::retry::never())
-                    .build()
-                    .map_err(transport_error)?;
-                let response = self.send_once(&client, upload, key_id, key).await?;
-                Ok(UploadedCapture::new(
-                    upload,
-                    response,
-                    self.source,
-                    key_id,
-                    key,
-                    stopped_at,
-                ))
-            },
-        )
+        tokio::time::timeout(attempt_budget(stopped_at)?, async {
+            let guard = arkret_egress_reqwest::EgressGuard::public_https();
+            let locked = guard
+                .lock_url_async(self.endpoint, op.as_str())
+                .await
+                .map_err(|_| WireError::Protocol("capture egress refused".into()))?;
+            let client = locked
+                .apply_to_client_builder(guard.apply_to_client_builder(reqwest::Client::builder()))
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .build()
+                .map_err(transport_error)?;
+            let response = self
+                .send_once(&client, upload, ciphertext, key_id, key)
+                .await?;
+            Ok(UploadedCapture::new(
+                upload,
+                response,
+                self.source,
+                key_id,
+                key,
+                stopped_at,
+            ))
+        })
         .await
         .map_err(|_| WireError::Protocol("capture finalization expired".into()))?
     }
@@ -246,6 +244,7 @@ impl CaptureDelivery<'_> {
         &self,
         client: &reqwest::Client,
         upload: &CaptureBlobUpload<'_>,
+        ciphertext: &bytes::Bytes,
         key_id: &DidUrl,
         key: &SigningKey,
     ) -> std::result::Result<
@@ -264,19 +263,28 @@ impl CaptureDelivery<'_> {
         for (name, value) in signed.request.headers {
             post = post.header(name, value);
         }
-        let mut spool = crate::Spool::default();
         let parts = signed.body.parts();
-        let length = std::num::NonZeroUsize::new(parts.iter().map(|part| part.len()).sum())
-            .ok_or_else(|| WireError::Protocol("empty upload".into()))?;
-        for part in parts {
-            spool
-                .append(length, part)
-                .map_err(|e| WireError::Protocol(e.to_string()))?;
+        if !std::ptr::eq(parts[1], ciphertext.as_ref()) {
+            return Err(WireError::Protocol("upload ciphertext owner changed".into()).into());
         }
-        let body = spool
-            .freeze()
-            .map_err(|e| WireError::Protocol(e.to_string()))?;
-        let mut response = post.body(body).send().await.map_err(transport_error)?;
+        let length: usize = parts.iter().map(|part| part.len()).sum();
+        let chunks = [
+            bytes::Bytes::copy_from_slice(parts[0]),
+            ciphertext.clone(),
+            bytes::Bytes::copy_from_slice(parts[2]),
+        ];
+        let frames = futures_util::stream::iter(
+            chunks
+                .into_iter()
+                .map(|chunk| Ok::<_, std::convert::Infallible>(http_body::Frame::data(chunk))),
+        );
+        let body = reqwest::Body::wrap(http_body_util::StreamBody::new(frames));
+        let mut response = post
+            .header(reqwest::header::CONTENT_LENGTH, length)
+            .body(body)
+            .send()
+            .await
+            .map_err(transport_error)?;
         let status = response.status();
         let media_type = response
             .headers()
@@ -345,6 +353,18 @@ impl CaptureDelivery<'_> {
         Ok(outcome)
     }
 }
+fn attempt_budget(stopped_at: arkret_canonical::Timestamp) -> Result<std::time::Duration> {
+    use std::time::Duration;
+    let remaining =
+        stopped_at + jiff::SignedDuration::from_secs(120) - arkret_canonical::Timestamp::now();
+    Duration::try_from(remaining)
+        .ok()
+        .and_then(|left| left.checked_sub(Duration::from_secs(5)))
+        .filter(|budget| !budget.is_zero())
+        .map(|budget| budget.min(Duration::from_secs(30)))
+        .ok_or_else(|| WireError::Protocol("capture upload budget exhausted".into()))
+}
+
 fn transport_error(error: reqwest::Error) -> UploadError {
     UploadError::Transport {
         timeout: error.is_timeout(),

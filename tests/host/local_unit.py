@@ -31,6 +31,7 @@ def main():
     package = Path("/run") / (unit + "-bin")
     link = Path("/run") / unit
     state = Path("/run/private") / unit
+    dedup = state.with_name(unit + "-dedup")
     require(not link.is_symlink() or link.resolve(strict=False) == state)
     require(not package.is_symlink() and not state.is_symlink())
     if options.action == "stage":
@@ -72,16 +73,21 @@ def main():
         require(systemctl("is-active", unit).returncode in (3, 4))
         if state.exists():
             shutil.rmtree(state)
+        if dedup.exists():
+            shutil.rmtree(dedup)
         if link.is_symlink():
             link.unlink()
+        dedup_link = link.with_name(unit + "-dedup")
+        if dedup_link.is_symlink():
+            dedup_link.unlink()
         shutil.rmtree(package)
         return
     keys = ["CADRA_STATION", "CADRA_DESTINATION", "CADRA_DOMAIN", "CADRA_SIGNING_METHOD", "CADRA_FOCUS"]
     env = dict(zip(keys, options.args, strict=True))
     require(re.fullmatch(r"https://127\.0\.0\.1:[0-9]{1,5}/?", env["CADRA_STATION"]))
-    env.update(CADRA_JOB=str(state), CADRA_TRUST_ROOT=str(package / "ca.pem"))
+    env.update(CADRA_JOB=str(state), CADRA_DEDUP_DIR=str(dedup), CADRA_TRUST_ROOT=str(package / "ca.pem"))
     properties = [
-        "DynamicUser=yes", "User=" + unit, "RuntimeDirectory=" + unit,
+        "DynamicUser=yes", "User=" + unit, "RuntimeDirectory=" + unit + " " + unit + "-dedup",
         "RuntimeDirectoryMode=0700", "RuntimeDirectoryPreserve=yes",
         "ProtectSystem=strict", "ProtectHome=yes", "PrivateTmp=yes", "PrivateDevices=yes",
         "NoNewPrivileges=yes", "LimitCORE=0", "UMask=0077", "CapabilityBoundingSet=",

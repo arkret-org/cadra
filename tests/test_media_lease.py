@@ -25,10 +25,19 @@ class LeaseTests(unittest.TestCase):
         return validate(self.lease, now)
 
     def test_half_open_window(self):
-        self.assertEqual(self.check(129), 1)
-        for now in (99, 130, 131):
+        self.assertEqual(self.check(121.75), 8.25)
+        for now in (99, 121.751, 129, 130, 131):
             with self.assertRaises(PermissionError):
                 self.check(now)
+
+    def test_full_track_reserves_cleanup(self):
+        self.lease["samples"] = 48000 * 30
+        for lifetime in (30, 37, 46):
+            self.claims["exp"] = self.lease["until"] = 100 + lifetime
+            with self.assertRaises(PermissionError):
+                self.check()
+        self.claims["exp"] = self.lease["until"] = 145
+        self.assertEqual(self.check(107), 38)
 
     def test_no_broader_grant(self):
         for field in ("canPublish", "canPublishData", "hidden", "recorder", "roomAdmin"):
