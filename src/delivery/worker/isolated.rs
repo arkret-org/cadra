@@ -25,7 +25,6 @@ pub(super) fn seal(timer: &Deadline) -> WorkerResult<()> {
         &hpke_private,
         &dedup_dir,
         timer,
-        Limits::load()?,
     )?;
     drop(hpke_private);
     let header = arkret_canonical::canonical_json_bytes(&(start, stop, artifact))?;

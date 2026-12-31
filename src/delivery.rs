@@ -176,6 +176,10 @@ impl CaptureDelivery<'_> {
 /// Attempt one delivery using a route established independently from the
 /// current parent authority. A retry must repeat discovery and sign afresh.
 impl CaptureDelivery<'_> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The public upload API keeps discovery evidence, ciphertext and signing credentials separate."
+    )]
     pub async fn upload(
         &self,
         upload: &CaptureBlobUpload<'_>,

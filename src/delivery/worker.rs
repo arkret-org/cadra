@@ -265,7 +265,7 @@ pub async fn run() -> WorkerResult<()> {
     };
     let mut receipt = send().await?;
     loop {
-        println!("CADRA_RECEIPT={}", &blob);
+        println!("CADRA_RECEIPT={}", blob);
         std::io::stdout().flush()?;
         let (head, retry): (StreamCommitId, bool) =
             serde_json::from_str(&read_control(&mut input)?)?;

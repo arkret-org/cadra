@@ -403,7 +403,7 @@ impl SignedCaptureDekHandoff {
             binding,
             &self.sender_actor_id,
             self.expires_at,
-            &*dek,
+            &dek,
             recipient_private_key,
         )?;
         Ok(dek)
@@ -483,9 +483,9 @@ impl CaptureHandoffDeduplicator {
         let mut hasher = Sha256::new();
         hasher.update(DEDUP_COMMITMENT_DOMAIN);
         hasher.update(recipient_private_key);
-        hasher.update(&(aad.len() as u64).to_be_bytes());
+        hasher.update((aad.len() as u64).to_be_bytes());
         hasher.update(&aad);
-        hasher.update(&(sender_bytes.len() as u64).to_be_bytes());
+        hasher.update((sender_bytes.len() as u64).to_be_bytes());
         hasher.update(&sender_bytes);
         hasher.update(dek);
         let mut commitment = [0_u8; 32];

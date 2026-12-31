@@ -52,8 +52,8 @@ pub(super) fn capture(
     hpke_private: &[u8; 32],
     dedup_dir: &std::path::Path,
     timer: &Deadline,
-    limits: Limits,
 ) -> WorkerResult<SealedCapture> {
+    let limits = Limits::load()?;
     let header = CaptureControlHeader::parse(line, limits)?;
     let budget = header.budget();
     let CaptureControlHeader {
