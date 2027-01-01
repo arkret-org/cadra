@@ -1,0 +1,84 @@
+name: Cadra recovery
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'recorder/**'
+      - 'deploy/**'
+      - 'Cargo.*'
+      - '.github/workflows/recovery.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  recovery:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: cadra
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          path: cadra
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          repository: ${{ github.repository_owner }}/arkret-rust-sdk
+          path: arkret-rust-sdk
+          persist-credentials: false
+      - name: Check hosted Windows workspace and build paths
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          function Assert-LocalDrive([string]$path) {
+            if (-not $path.StartsWith('D:\', [StringComparison]::OrdinalIgnoreCase)) {
+              throw "Expected a local D drive"
+            }
+            while ($path) {
+              if ((Test-Path -LiteralPath $path) -and
+                  ((Get-Item -Force -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Redirected build directory"
+              }
+              $path = Split-Path -Parent $path
+            }
+          }
+          Assert-LocalDrive $env:RUNNER_TEMP
+          Assert-LocalDrive $env:GITHUB_WORKSPACE
+          $env:CARGO_HOME = Join-Path $env:RUNNER_TEMP 'cadra-cargo'
+          "CARGO_HOME=$env:CARGO_HOME" >> $env:GITHUB_ENV
+          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          $metadata = cargo metadata --locked --format-version 1 --no-deps | ConvertFrom-Json
+          Assert-LocalDrive $metadata.target_directory
+      - name: Prepare disposable offline guest tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 busybox-static linux-image-virtual cpio kmod zstd
+          kernel=$(find /boot -name 'vmlinuz-*-generic' | sort -V | tail -1)
+          sudo install -m 0644 "$kernel" "$RUNNER_TEMP/$(basename "$kernel")"
+          echo "CADRA_TEST_KERNEL=$RUNNER_TEMP/$(basename "$kernel")" >> "$GITHUB_ENV"
+      - name: Verify worker, locks, supervisor and recorder
+        run: |
+          cargo metadata --locked --format-version 1 --no-deps
+          cargo test --locked --all-targets
+      - name: Verify local policy
+        run: python -B -m unittest deploy.test_supervisor recorder.test_livekit_audio tests.test_media_lease
+      - name: Interrupt the writer and recover in another process
+        if: runner.os == 'Windows'
+        run: python -B tests/host/recovery.py
+      - name: Interrupt the writer and power cut disposable guests
+        if: runner.os == 'Linux'
+        run: python3 -B tests/host/recovery.py --guest

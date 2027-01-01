@@ -201,6 +201,24 @@ fn invalid(e: impl std::fmt::Display) -> WireError {
 }
 
 #[cfg(test)]
+pub(super) fn sign_for_recovery_test(
+    artifact: CaptureBlobArtifact,
+    start: &StreamCommit,
+    stop: &StreamCommit,
+    key: &SigningKey,
+) -> Result<AuthoredEvent> {
+    sign(
+        artifact,
+        start.commit_id.clone(),
+        stop.committed_at,
+        DidCoreId::new("ak:did_core:web:media.example").unwrap(),
+        &DidUrl::new("did:web:media.example#recording").unwrap(),
+        key,
+        stop.committed_at,
+    )
+}
+
+#[cfg(test)]
 #[test]
 fn original_recording_proof_binds_pending_revision_and_closes_at_deadline() {
     use arkret_models_collaboration::events_payloads::call::CallRecordingArtifact;

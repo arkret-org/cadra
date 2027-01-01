@@ -167,6 +167,58 @@ class JobWatch:
         self.terminate()
 
 
+def digest(value):
+    require(len(value) == 64 and all(c in "0123456789abcdef" for c in value))
+    return value
+
+
+class IsolationError(RuntimeError):
+    """Only fixed reason codes may leave the private job directory."""
+
+
+def inspect_outbox(outbox, ledger):
+    # The job lock is held. Never delete or relocate suspect records: this
+    # directory must stay blocked, even when the service manager restarts it.
+    if ledger.is_symlink() or (ledger.exists() and (
+            not ledger.is_file() or ledger.stat().st_size != 64)):
+        raise IsolationError("invalid-ledger")
+    entries = set()
+    for item in outbox.iterdir():
+        if item.is_symlink() or not item.is_file() or len(entries) >= 3:
+            raise IsolationError("unexpected-entry")
+        entries.add(item.name)
+    if not entries and not ledger.exists():
+        return None, False
+    intents = [name[:-7] for name in entries if name.endswith(".intent")]
+    if len(intents) != 1:
+        raise IsolationError("missing-or-ambiguous-intent")
+    try:
+        intent = digest(intents[0])
+    except RuntimeError:
+        raise IsolationError("invalid-intent") from None
+    if ledger.exists() and ledger.read_bytes() != intent.encode("ascii"):
+        raise IsolationError("ledger-conflict")
+    entries.remove(intent + ".intent")
+    if not entries:
+        return intent, False
+    if not ledger.exists():
+        raise IsolationError("unbound-record")
+    entries.discard(intent + ".ready")
+    if entries:
+        if len(entries) != 1:
+            raise IsolationError("ambiguous-stage")
+        prefix = intent + ".ready."
+        name = entries.pop()
+        salt = name[len(prefix):-len(".pending")]
+        if not (name.startswith(prefix) and name.endswith(".pending")
+                and 1 <= len(salt) <= 39 and salt.isascii() and salt.isdecimal()
+                and str(int(salt)) == salt and int(salt) < 1 << 128):
+            raise IsolationError("unexpected-record")
+    # Only the worker may authenticate or publish a signed stage. Do not
+    # provide credentials or fall back to a new signature on any failure.
+    return intent, True
+
+
 def run():
     os.umask(0o077)
     if sys.argv[1:] == ["--provision"]:
@@ -213,34 +265,18 @@ def run():
     env.update(TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch))
     env["CADRA_OUTBOX"] = str(outbox)
     ledger = job / "intent"
-    def digest(value):
-        require(len(value) == 64 and all(c in "0123456789abcdef" for c in value))
-        return value
-    require(not ledger.is_symlink())
-    entries = list(outbox.iterdir())
-    require(all(p.suffix in (".intent", ".pending", ".ready") and not p.is_symlink()
-                and p.is_file() for p in entries))
-    if ledger.exists():
-        intent = digest(ledger.read_text("ascii"))
-        require({p.name for p in entries if p.suffix == ".intent"} == {intent + ".intent"})
-        ready = [p.name for p in entries if p.suffix == ".ready"]
-        if ready:
-            require(ready == [intent + ".ready"])
+    intent, signed = inspect_outbox(outbox, ledger)
+    if signed:
+        try:
             subprocess.run([worker, intent], env=env, stdin=subprocess.DEVNULL,
                            check=True, timeout=15)
-            return
-        env["CADRA_RESUME_INTENT"] = intent
-    elif entries:
-        # Publication precedes the controller acknowledgement. Recover only
-        # the unique, completely linked intent. The worker verifies the digest,
-        # renewed Stop and complete service binding before it may upload.
-        intents = [p for p in entries if p.suffix == ".intent"]
-        require(len(intents) == 1 and all(p.suffix in (".intent", ".pending") for p in entries))
-        require(not intents[0].is_symlink() and intents[0].is_file())
-        intent = digest(intents[0].stem)
+        except subprocess.SubprocessError:
+            raise IsolationError("unverified-ready") from None
+        return
+    if intent is not None:
+        # The worker checks the intent and current authority before upload.
         env["CADRA_RESUME_INTENT"] = intent
     else:
-        intent = None
         dedup = Path(os.environ["CADRA_DEDUP_DIR"])
         require(dedup.is_absolute() and dedup.is_dir() and not dedup.is_symlink())
         require(not dedup.resolve().is_relative_to(job.resolve())
@@ -308,5 +344,7 @@ def run():
 if __name__ == "__main__":
     try:
         run()
+    except IsolationError as error:
+        sys.exit(f"Cadra isolated job for offline audit ({error})")
     except Exception:
         sys.exit("Cadra supervisor refused the job")

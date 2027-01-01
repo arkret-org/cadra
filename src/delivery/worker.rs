@@ -129,7 +129,7 @@ pub async fn run() -> WorkerResult<()> {
     }
     let env = |name: &str| std::env::var(name).map_err(|_| WorkerExitReason::Configuration);
     let outbox = std::path::PathBuf::from(env("CADRA_OUTBOX")?);
-    if !outbox.is_absolute() || !outbox.is_dir() {
+    if !outbox.is_absolute() || !outbox.symlink_metadata()?.is_dir() {
         return Err("private outbox required".into());
     }
     if let Some(intent) = std::env::args().nth(1) {
@@ -143,17 +143,21 @@ pub async fn run() -> WorkerResult<()> {
                 .map_err(|_| WorkerExitReason::Configuration)
         })
         .transpose()?;
+    let mut resume_lock = None;
     let restored = if let Some(handle) = &resume {
         let restored = outbox::restore(&outbox, handle).map_err(|_| WorkerExitReason::Recovery)?;
         let (_, (_, stop, artifact, _)) = &restored;
         let end = delivery_end(stop.commit.committed_at, artifact);
         check_times(stop.commit.committed_at, artifact, Timestamp::now())?;
         timer.until(end, Duration::from_secs(15))?;
-        if outbox.join(format!("{handle}.ready")).try_exists()? {
-            return Err(WorkerExitReason::Recovery.into());
-        }
+        // Another signer may have completed while the frozen bytes were read.
+        // Take the claim before asking the supervisor for credentials.
+        resume_lock = Some(outbox::claim(&outbox, handle)?);
         Some(restored)
     } else {
+        if outbox.read_dir()?.next().is_some() {
+            return Err(WorkerExitReason::Recovery.into());
+        }
         dedup_directory()?;
         None
     };
@@ -239,7 +243,11 @@ pub async fn run() -> WorkerResult<()> {
         Some(handle) => handle,
         None => outbox::store(&outbox, binding, &start, &stop, &artifact, &ciphertext)?,
     };
-    let _lock = outbox::claim(&outbox, &digest)?;
+    let _lock = match resume_lock {
+        Some(lock) => lock,
+        None => outbox::claim(&outbox, &digest)?,
+    };
+    outbox::announce(&outbox, &digest)?;
     if Timestamp::now() >= until {
         return Err(WorkerExitReason::Expired.into());
     }
@@ -281,15 +289,16 @@ pub async fn run() -> WorkerResult<()> {
         }
         receipt = next;
     }
-    let ready =
-        receipt.sign_capture_ready(&start.commit, &stop.commit, &key, |artifact, _, _| {
-            if artifact.commitment().0 != &blob {
-                return Err(WireError::Protocol("changed recording".into()));
-            }
-            Ok(())
-        })?;
-    let bytes = arkret_canonical::canonical_json_bytes(&ready.into_event())?;
-    let handle = outbox::publish_ready(&outbox, &digest, &bytes)?;
+    let (handle, bytes) = outbox::publish_ready(&outbox, &digest, || {
+        let ready =
+            receipt.sign_capture_ready(&start.commit, &stop.commit, &key, |artifact, _, _| {
+                if artifact.commitment().0 != &blob {
+                    return Err(WireError::Protocol("changed recording".into()));
+                }
+                Ok(())
+            })?;
+        Ok(arkret_canonical::canonical_json_bytes(&ready.into_event())?)
+    })?;
     timer.arm(Duration::from_secs(15))?;
     println!("CADRA_HANDLE={handle}");
     println!("CADRA_READY={}", std::str::from_utf8(&bytes)?);

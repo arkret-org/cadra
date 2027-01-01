@@ -20,5 +20,5 @@ COPY --from=build /opt/cadra /opt/cadra
 USER 10002:10002
 WORKDIR /opt/cadra
 RUN python -I -B -c "from livekit.rtc._ffi_client import FfiClient; FfiClient.instance._dispose()" && \
-    test "$(./cadra 2>&1 || test $? = 1)" = 'Cadra refused or could not complete the recording'
+    { status=0; result="$(./cadra 2>&1)" || status=$?; test "$status" = 1 && test "$result" = 'Cadra refused recording (Configuration)'; }
 ENTRYPOINT ["python", "-I", "-B", "/opt/cadra/supervisor.py"]

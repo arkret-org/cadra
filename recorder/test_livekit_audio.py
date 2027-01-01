@@ -150,7 +150,7 @@ class ShutdownTests(unittest.IsolatedAsyncioTestCase):
             cert = Path(directory) / "cert.pem"
             subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
                             "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=sfu.example",
-                            "-addext", "subjectAltName=DNS:sfu.example"],
+                            "-addext", "subjectAltName=DNS:sfu.example,IP:1.1.1.1,IP:2606:4700:4700::1111"],
                            stderr=subprocess.DEVNULL, check=True)
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.load_cert_chain(cert, key)
@@ -164,8 +164,8 @@ class ShutdownTests(unittest.IsolatedAsyncioTestCase):
             async def respond(reader, writer):
                 try:
                     requests.append(await reader.readuntil(b"\r\n\r\n"))
-                    if len(requests) == 1:
-                        writer.write(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n")
+                    if len(requests) != 2:
+                        writer.write(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
                         await writer.drain()
                         writer.write(await reader.readexactly(4))
                     else:
@@ -177,16 +177,18 @@ class ShutdownTests(unittest.IsolatedAsyncioTestCase):
             async with await asyncio.start_server(respond, "127.0.0.1", 0, ssl=ctx) as server:
                 port = server.sockets[0].getsockname()[1]
                 trust = ssl.create_default_context(cafile=str(cert))
-                with (patch.object(livekit_audio, "endpoint", return_value=f"wss://127.0.0.1:{port}"),
-                      patch.object(ssl, "create_default_context", return_value=trust)):
-                    for redirect in (False, True):
+                async def probe(host, context, accepted):
+                    with (patch.object(livekit_audio, "endpoint", return_value=f"wss://127.0.0.1:{port}"),
+                          patch.object(ssl, "create_default_context", return_value=context)):
                         async with asyncio.timeout(8), livekit_audio.signalling(
-                                "wss://sfu.example:7443", "real.token.signature") as (target, ticket):
+                                f"wss://{host}:7443", "real.token.signature") as (target, ticket):
                             self.assertNotEqual(ticket, "real.token.signature")
-                            reader, writer = await asyncio.open_connection("127.0.0.1", int(target.rsplit(":",1)[1]))
-                            writer.write(f"GET /rtc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {ticket}\r\nUpgrade: websocket\r\n\r\n".encode())
+                            reader, writer = await asyncio.open_connection(
+                                "127.0.0.1", int(target.rsplit(":", 1)[1]))
+                            writer.write((f"GET /rtc HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n"
+                                          f"Authorization: Bearer {ticket}\r\nUpgrade: websocket\r\n\r\n").encode())
                             await writer.drain()
-                            if redirect:
+                            if not accepted:
                                 self.assertEqual(await reader.read(), b"")
                             else:
                                 self.assertIn(b"101", await reader.readuntil(b"\r\n\r\n"))
@@ -195,9 +197,59 @@ class ShutdownTests(unittest.IsolatedAsyncioTestCase):
                                 self.assertEqual(await reader.readexactly(4), b"ping")
                             writer.close()
                             await writer.wait_closed()
-                self.assertEqual(names, ["sfu.example"] * 2)
+
+                await probe("sfu.example", trust, True)
+                await probe("sfu.example", trust, False)
+                await probe("1.1.1.1", trust, True)
+                await probe("[2606:4700:4700::1111]", trust, True)
+                self.assertEqual(names, ["sfu.example", "sfu.example", None, None])
                 self.assertIn(b"Host: sfu.example:7443", requests[0])
-                self.assertIn(b"Bearer real.token.signature", requests[0])
+                self.assertIn(b"Host: 1.1.1.1:7443", requests[2])
+                self.assertIn(b"Host: [2606:4700:4700::1111]:7443", requests[3])
+                for request in requests:
+                    self.assertIn(b"Bearer real.token.signature", request)
+
+                # The local peer must never see the actual token. The upstream
+                # peer must see no HTTP request at all on TLS validation failure.
+                untrusted = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                # The server expects its clients to abort these TLS handshakes.
+                loop = asyncio.get_running_loop()
+                self.addCleanup(loop.set_debug, loop.get_debug())
+                loop.set_debug(False)
+                await probe("wrong.example", trust, False)
+                await probe("1.1.1.2", trust, False)
+                await probe("sfu.example", untrusted, False)
+                self.assertEqual(len(requests), 4)
+
+    async def test_only_upgrade_and_bearer_ticket_can_forward_credentials(self):
+        request = (b"GET /rtc/v1?join_request=fixture HTTP/1.1\r\nHost: localhost\r\n"
+                   b"Connection: Upgrade\r\nUpgrade: websocket\r\nAuthorization: Bearer ticket\r\n\r\n")
+        for before, after in ((b"/rtc/v1", b"/rtc-unrelated"),
+                              (b"Upgrade: websocket", b"X-Upgrade: websocket"),
+                              (b"Bearer ticket", b"Bearer not-ticket"),
+                              (b"Authorization:", b"X-Authorization:"),
+                              (b"Host:", b"Host: another\r\nHost:"),
+                              (b"Connection: Upgrade", b"Connection: close")):
+            reader = asyncio.StreamReader()
+            reader.feed_data(request.replace(before, after))
+            reader.feed_eof()
+            upstream = asyncio.StreamReader()
+            upstream.feed_eof()
+            tls = unittest.mock.MagicMock()
+            tls.drain = unittest.mock.AsyncMock()
+            with self.subTest(after=after), self.assertRaises(PermissionError):
+                await livekit_audio.relay_upgrade((reader, None), (upstream, tls), b"sfu.example",
+                                                 b"ticket", b"real.token.signature")
+            tls.write.assert_not_called()
+
+    async def test_reject_ambiguous_signalling_authority_before_dns(self):
+        with patch.object(asyncio.get_running_loop(), "getaddrinfo") as resolve:
+            for raw in ("wss://[2606:4700::1]extra", "wss://sfu.example:",
+                        "wss://user@sfu.example", "wss://sfu.example/?", "wss://127.0.0.1",
+                        "ws://127.0.0.1/rtc", "ws://127.0.0.1#/path", "https://sfu.example"):
+                with self.subTest(raw=raw), self.assertRaises((PermissionError, ValueError)):
+                    await livekit_audio.endpoint(raw)
+            resolve.assert_not_called()
 
     async def test_mixed_dns_and_pin(self):
         loop = asyncio.get_running_loop()

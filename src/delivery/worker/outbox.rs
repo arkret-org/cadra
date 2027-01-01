@@ -1,6 +1,46 @@
 use arkret_canonical::canonical::sha256_hex_from_slices;
 
 use super::*;
+use std::path::{Path, PathBuf};
+
+// Each outbox belongs to one job. Preserve ambiguous or legacy entries in
+// place for offline inspection. Never select a winner by directory order.
+fn ready_files(outbox: &Path, digest: &str) -> WorkerResult<(bool, Option<PathBuf>)> {
+    if !valid_digest(digest) {
+        return Err(WorkerExitReason::Recovery.into());
+    }
+    let intent = format!("{digest}.intent");
+    let target = format!("{digest}.ready");
+    let prefix = format!("{target}.");
+    let mut staged = None;
+    let mut published = false;
+    for entry in outbox.read_dir()? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| WorkerExitReason::Recovery)?;
+        if !entry.file_type()?.is_file() {
+            return Err(WorkerExitReason::Recovery.into());
+        }
+        if name == intent {
+            continue;
+        }
+        if name == target {
+            published = true;
+            continue;
+        }
+        let salt = name
+            .strip_prefix(&prefix)
+            .and_then(|raw| raw.strip_suffix(".pending"))
+            .ok_or(WorkerExitReason::Recovery)?;
+        if !salt.parse::<u128>().is_ok_and(|n| n.to_string() == salt) || staged.is_some() {
+            return Err(WorkerExitReason::Recovery.into());
+        }
+        staged = Some(entry.path());
+    }
+    Ok((published, staged))
+}
 
 pub(super) fn claim(outbox: &std::path::Path, digest: &str) -> WorkerResult<std::fs::File> {
     // OS releases this lock on crash. Only one process can finalize an intent.
@@ -9,9 +49,13 @@ pub(super) fn claim(outbox: &std::path::Path, digest: &str) -> WorkerResult<std:
         .write(true)
         .open(outbox.join(format!("{digest}.intent")))?;
     lock.try_lock()?;
-    if outbox.join(format!("{digest}.ready")).try_exists()? {
+    if ready_files(outbox, digest)? != (false, None) {
         return Err(WorkerExitReason::Recovery.into());
     }
+    Ok(lock)
+}
+
+pub(super) fn announce(outbox: &Path, digest: &str) -> WorkerResult<()> {
     if let Some(job) = std::env::var_os("CADRA_JOB") {
         let job = std::path::PathBuf::from(job);
         if job.join("outbox") != outbox {
@@ -21,7 +65,7 @@ pub(super) fn claim(outbox: &std::path::Path, digest: &str) -> WorkerResult<std:
     }
     println!("CADRA_INTENT={digest}");
     std::io::stdout().flush()?;
-    Ok(lock)
+    Ok(())
 }
 
 fn valid_digest(value: &str) -> bool {
@@ -32,27 +76,29 @@ fn valid_digest(value: &str) -> bool {
 }
 
 pub(super) fn publish_ready(
-    outbox: &std::path::Path,
+    outbox: &Path,
     intent: &str,
-    bytes: &[u8],
-) -> WorkerResult<String> {
-    if !valid_digest(intent) || bytes.len() > 262144 {
+    sign: impl FnOnce() -> WorkerResult<Vec<u8>>,
+) -> WorkerResult<(String, Vec<u8>)> {
+    if ready_files(outbox, intent)? != (false, None) {
         return Err(WorkerExitReason::Recovery.into());
     }
-    let checksum = sha256_hex_from_slices(&[intent.as_bytes(), bytes]);
-    persist_parts(
-        outbox,
-        &format!("{intent}.ready"),
-        &[checksum.as_bytes(), bytes],
-    )?;
-    Ok(arkret_canonical::canonical::sha256_hex(bytes))
+    let name = format!("{intent}.ready");
+    // Reserve the existing staging slot BEFORE invoking the signer. A torn
+    // signature must not be mistaken for a never-signed, resumable upload.
+    let (pending, file) = stage(outbox, &name)?;
+    file.sync_all()?;
+    sync_directory(outbox)?;
+    let bytes = sign()?;
+    if bytes.is_empty() || bytes.len() > 262144 {
+        return Err(WorkerExitReason::Recovery.into());
+    }
+    let checksum = sha256_hex_from_slices(&[intent.as_bytes(), &bytes]);
+    finish(outbox, &name, pending, file, &[checksum.as_bytes(), &bytes])?;
+    Ok((arkret_canonical::canonical::sha256_hex(&bytes), bytes))
 }
 
-fn read_ready(outbox: &std::path::Path, intent: &str) -> WorkerResult<Vec<u8>> {
-    if !valid_digest(intent) {
-        return Err(WorkerExitReason::Recovery.into());
-    }
-    let path = outbox.join(format!("{intent}.ready"));
+fn read_record(path: &Path, intent: &str) -> WorkerResult<Vec<u8>> {
     if !path.symlink_metadata()?.is_file() {
         return Err(WorkerExitReason::Recovery.into());
     }
@@ -78,7 +124,20 @@ pub(super) fn recover_ready(
     intent: &str,
     expected: Option<&str>,
 ) -> WorkerResult<()> {
-    let bytes = read_ready(outbox, intent)?;
+    let (published, staged) = ready_files(outbox, intent)?;
+    let target = outbox.join(format!("{intent}.ready"));
+    let path = if published {
+        target.as_path()
+    } else {
+        staged.as_deref().ok_or(WorkerExitReason::Recovery)?
+    };
+    let bytes = read_record(path, intent)?;
+    if published
+        && let Some(stage) = &staged
+        && read_record(stage, intent)? != bytes
+    {
+        return Err(WorkerExitReason::Recovery.into());
+    }
     if expected.is_some_and(|hash| arkret_canonical::canonical::sha256_hex(&bytes) != hash) {
         return Err(WorkerExitReason::Recovery.into());
     }
@@ -91,9 +150,16 @@ pub(super) fn recover_ready(
         CaptureBlobArtifact::Recording(a) => ("recording_transition", serde_json::json!(a)),
         CaptureBlobArtifact::Transcript(a) => ("transcript_transition", serde_json::json!(a)),
     };
+    let proof = event
+        .producer_proof
+        .as_ref()
+        .ok_or(WorkerExitReason::Recovery)?;
     let result = &event.payload[transition];
     if event.kind != EventKind::CallState
         || event.scope_ref != start.event.scope_ref
+        || binding["signing_method"].as_str() != Some(proof.verification_method.as_str())
+        || event.payload["call_id"] != expected_artifact["call_id"]
+        || result["recording_id"] != expected_artifact["recording_id"]
         || result["from"] != "stopped"
         || result["to"] != "ready"
         || result["expected_commit_id"] != start.commit.commit_id.as_str()
@@ -107,10 +173,7 @@ pub(super) fn recover_ready(
         .ok_or(WorkerExitReason::Recovery)?;
     let envelope = arkret_signatures::EventProofBuilder::new().envelope_bytes(&event)?;
     arkret_signatures::verify_ed25519_event_proof_with_digest_suite(
-        event
-            .producer_proof
-            .as_ref()
-            .ok_or(WorkerExitReason::Recovery)?,
+        proof,
         &envelope,
         &event.actor_id,
         &arkret_signatures::PublicKeyMaterial::Ed25519Raw {
@@ -118,6 +181,28 @@ pub(super) fn recover_ready(
         },
         suite,
     )?;
+    if let Some(stage) = staged {
+        // A complete stage is not a commit. Only after full signature and
+        // intent verification may we finish the interrupted no-clobber link.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(outbox.join(format!("{intent}.intent")))?;
+        lock.try_lock()?;
+        if ready_files(outbox, intent)? != (published, Some(stage.clone()))
+            || read_record(&stage, intent)? != bytes
+        {
+            return Err(WorkerExitReason::Recovery.into());
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stage)?
+            .sync_all()?;
+        if !published {
+            std::fs::hard_link(&stage, &target)?;
+        }
+        commit_link(outbox, &target, &stage)?;
+    }
     println!("CADRA_READY={}", std::str::from_utf8(&bytes)?);
     Ok(())
 }
@@ -232,6 +317,11 @@ pub(super) fn persist(outbox: &std::path::Path, name: &str, bytes: &[u8]) -> Wor
 }
 
 fn persist_parts(outbox: &std::path::Path, name: &str, parts: &[&[u8]]) -> WorkerResult<()> {
+    let (pending, file) = stage(outbox, name)?;
+    finish(outbox, name, pending, file, parts)
+}
+
+fn stage(outbox: &Path, name: &str) -> WorkerResult<(PathBuf, std::fs::File)> {
     let mut options = std::fs::OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -239,25 +329,51 @@ fn persist_parts(outbox: &std::path::Path, name: &str, parts: &[&[u8]]) -> Worke
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    // A crash may leave an incomplete staging file. Never resume it or
-    // replace a completed receipt, even when two recovery workers race.
     let mut salt = [0; 16];
     getrandom::fill(&mut salt).map_err(|_| "entropy unavailable")?;
     let pending = outbox.join(format!("{name}.{}.pending", u128::from_ne_bytes(salt)));
+    let file = options.open(&pending)?;
+    Ok((pending, file))
+}
+
+fn sync_directory(_outbox: &Path) -> WorkerResult<()> {
+    #[cfg(unix)]
+    std::fs::File::open(_outbox)?.sync_all()?;
+    Ok(())
+}
+
+fn commit_link(outbox: &Path, _target: &Path, pending: &Path) -> WorkerResult<()> {
+    // Keep the source link until the final name is durable.
+    #[cfg(windows)]
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(_target)?
+        .sync_all()?;
+    sync_directory(outbox)?;
+    std::fs::remove_file(pending)?;
+    sync_directory(outbox)
+}
+
+fn finish(
+    outbox: &Path,
+    name: &str,
+    pending: PathBuf,
+    mut file: std::fs::File,
+    parts: &[&[u8]],
+) -> WorkerResult<()> {
     let target = outbox.join(name);
-    let mut file = options.open(&pending)?;
     let total = parts.iter().map(|part| part.len()).sum();
-    let written = crate::spool::check_space(&file, total)
-        .map_err(std::io::Error::other)
-        .and_then(|()| parts.iter().try_for_each(|part| file.write_all(part)))
-        .and_then(|()| file.sync_all());
+    crate::spool::check_space(&file, total)?;
+    for part in parts {
+        file.write_all(part)?;
+    }
+    file.sync_all()?;
     drop(file);
     #[cfg(test)]
-    if written.is_ok() && std::env::var_os("CADRA_TEST_SYNCED_EXIT").is_some() {
-        std::process::exit(81);
+    if name.ends_with(".ready") {
+        persistence_tests::power_cut("staged");
     }
-    let published = written.and_then(|()| std::fs::hard_link(&pending, &target));
-    let cleanup = std::fs::remove_file(&pending);
+    let published = std::fs::hard_link(&pending, &target);
     match published {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -280,103 +396,8 @@ fn persist_parts(outbox: &std::path::Path, name: &str, parts: &[&[u8]]) -> Worke
         }
         Err(error) => return Err(error.into()),
     }
-    cleanup?;
-    #[cfg(unix)]
-    std::fs::File::open(outbox)?.sync_all()?;
-    Ok(())
+    commit_link(outbox, &target, &pending)
 }
 
 #[cfg(test)]
-mod persistence_tests {
-    use super::*;
-
-    #[test]
-    fn verify_stream_rejects_changed_and_truncated_bodies() {
-        use std::io::Seek;
-        let mut file = tempfile::tempfile().unwrap();
-        let body = vec![7u8; 65539];
-        let digest = sha256_hex_from_slices(&[b"size", b"header", &body]);
-        file.write_all(&body).unwrap();
-        file.rewind().unwrap();
-        verify_stream(&mut file, body.len(), b"size", b"header", &digest).unwrap();
-        file.rewind().unwrap();
-        file.write_all(b"x").unwrap();
-        file.rewind().unwrap();
-        assert!(verify_stream(&mut file, body.len(), b"size", b"header", &digest).is_err());
-        file.set_len(65536).unwrap();
-        file.rewind().unwrap();
-        assert!(verify_stream(&mut file, body.len(), b"size", b"header", &digest).is_err());
-    }
-
-    #[test]
-    fn interrupted_ready_publication() {
-        const INTENT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        if let Some(path) = std::env::var_os("CADRA_TEST_PUBLICATION_DIRECTORY") {
-            publish_ready(std::path::Path::new(&path), INTENT, b"signed bytes").unwrap();
-            std::process::exit(82);
-        }
-        let dir = tempfile::tempdir().unwrap();
-        for synced in [true, false] {
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child
-                .args([
-                    "--exact",
-                    "delivery::worker::outbox::persistence_tests::interrupted_ready_publication",
-                ])
-                .env("CADRA_TEST_PUBLICATION_DIRECTORY", dir.path());
-            if synced {
-                child.env("CADRA_TEST_SYNCED_EXIT", "1");
-            }
-            assert_eq!(
-                child.status().unwrap().code(),
-                Some(if synced { 81 } else { 82 })
-            );
-            let recovered = read_ready(dir.path(), INTENT);
-            if synced {
-                assert!(recovered.is_err());
-            } else {
-                assert_eq!(recovered.unwrap(), b"signed bytes");
-                assert!(publish_ready(dir.path(), INTENT, b"new bytes").is_err());
-            }
-        }
-    }
-
-    #[test]
-    fn ready_has_one_commit_point_and_is_bound_to_its_intent() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path();
-        let intent = "a".repeat(64);
-        let other = "b".repeat(64);
-        let target = path.join(format!("{intent}.ready"));
-        fs::write(path.join(format!("{intent}.ready.0.pending")), b"partial").unwrap();
-        assert!(read_ready(path, &intent).is_err());
-        let handle = publish_ready(path, &intent, b"original").unwrap();
-        assert_eq!(handle, arkret_canonical::canonical::sha256_hex(b"original"));
-        assert!(publish_ready(path, &intent, b"replacement").is_err());
-        assert_eq!(read_ready(path, &intent).unwrap(), b"original");
-        fs::copy(&target, path.join(format!("{other}.ready"))).unwrap();
-        assert!(read_ready(path, &other).is_err());
-        fs::write(&target, [0; 72]).unwrap();
-        assert!(read_ready(path, &intent).is_err());
-    }
-    use std::fs;
-
-    #[test]
-    fn interrupted_stage_cannot_block_or_replace_a_completed_intent() {
-        let mut salt = [0; 16];
-        getrandom::fill(&mut salt).unwrap();
-        let dir = std::env::temp_dir().join(format!("cadra-test-{}", u128::from_ne_bytes(salt)));
-        fs::create_dir(&dir).unwrap();
-        let stale = dir.join("test.intent.pending");
-        fs::write(&stale, b"partial").unwrap();
-        persist(&dir, "test.intent", b"complete").unwrap();
-        persist(&dir, "test.intent", b"complete").unwrap();
-        assert!(persist(&dir, "test.intent", b"conflict").is_err());
-        let target = dir.join("test.intent");
-        assert_eq!(fs::read(&target).unwrap(), b"complete");
-        assert_eq!(fs::read(&stale).unwrap(), b"partial");
-        fs::remove_file(target).unwrap();
-        fs::remove_file(stale).unwrap();
-        fs::remove_dir(dir).unwrap();
-    }
-}
+mod persistence_tests;

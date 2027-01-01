@@ -1,0 +1,114 @@
+[
+  {
+    "event": {
+      "kind": "ak.call.recording.start",
+      "scope_ref": {
+        "kind": "realm",
+        "realm_id": "ak:realm:AXhKITzz2LgqYwjEx7_O3gNJ1DFsB6563X_fKZ-Lqk1X"
+      },
+      "actor_id": {
+        "kind": "account",
+        "account_id": {
+          "principal_id": "ak:did_core:web:alice.example",
+          "station_id": "ak:did_core:web:station.example"
+        }
+      },
+      "created_at": "2026-09-20T00:00:00.020Z",
+      "payload": {
+        "call_id": "ak:call:AfVVUsi9-2OmlMwAfpue7PUAuIAvjpj__E29IFalqvPK",
+        "recording_id": "recording-segment",
+        "capture_producer": {
+          "kind": "media_service",
+          "service_id": "ak:did_core:web:media.example"
+        },
+        "capture_kind": "recording",
+        "recording_media_kind": "audio",
+        "visible_notice": true,
+        "capture_metadata": {
+          "key_ref": {
+            "algorithm": "MLS",
+            "group_state_ref": "ak:event:Afxo20knrlp2e1BHmy38RD6AiQQWgmCmG-dlctIZsb7S"
+          },
+          "retention": {
+            "consent_confirmed": true,
+            "retention_expires_at": "2027-09-20T00:00:00.000Z"
+          }
+        }
+      },
+      "authorization_ref": "ak:grant:ATUc-Q9TpKG--0BjqVSEOhcWjKpZ8WxhJJMjzWKojpc7",
+      "event_id": "ak:event:ASz-pcncEH4wLgX4ZxRW2LWbO7IG5K3xlO1MGm04jLlP",
+      "producer_proof": {
+        "verification_method": "did:web:alice.example#ak:device:01964137-0000-7000-8000-000000000001",
+        "created_at": "2026-09-20T00:00:00.020Z",
+        "signature": "lTNGurOci905ZjGYmq72cjv3CpXPrUR2D2tRu4HwxRS2CgbDmN6_Zse1R77LdgsE0GwqvWxukxRo9o8PeIBsCw"
+      }
+    },
+    "commit": {
+      "commit_id": "ak:stream_commit:Ab9AEKKvne00Am4RibXOeFV_HfRjmO2xxxFTGj2XyMze",
+      "stream_ref": {
+        "kind": "realm",
+        "realm_id": "ak:realm:AXhKITzz2LgqYwjEx7_O3gNJ1DFsB6563X_fKZ-Lqk1X"
+      },
+      "stream_position": 20,
+      "previous_commit_id": "ak:stream_commit:AanyBykm8aZnF8uiXjJDPJTNPBhzVDfOAxuLl0XZj2ap",
+      "event_id": "ak:event:ASz-pcncEH4wLgX4ZxRW2LWbO7IG5K3xlO1MGm04jLlP",
+      "governance_generation": "1",
+      "authority_ref": "ak:event:AUaXaB3ua8KXoh5BuHR1BG-1wwt3Gb8k9OM6EYovcdam",
+      "committed_at": "2026-09-20T00:00:00.020Z",
+      "signature": {
+        "verification_method": "did:webvh:z6mkfixturestationa:station-a.example#assertion-fixture",
+        "created_at": "2026-09-20T00:00:00.000Z",
+        "signature": "69RfNG0X45gmxOwMfFDkX6wq-zw5K0kR8PCPj0FKeoFmgjG-bzukXUMFu9UCCLI9GhDq9TOo5yuxaWIhtCB3AA"
+      }
+    }
+  },
+  {
+    "event": {
+      "kind": "ak.call.state",
+      "scope_ref": {
+        "kind": "realm",
+        "realm_id": "ak:realm:AXhKITzz2LgqYwjEx7_O3gNJ1DFsB6563X_fKZ-Lqk1X"
+      },
+      "actor_id": {
+        "kind": "account",
+        "account_id": {
+          "principal_id": "ak:did_core:web:alice.example",
+          "station_id": "ak:did_core:web:station.example"
+        }
+      },
+      "created_at": "2026-09-20T00:00:00.021Z",
+      "payload": {
+        "call_id": "ak:call:AfVVUsi9-2OmlMwAfpue7PUAuIAvjpj__E29IFalqvPK",
+        "recording_transition": {
+          "recording_id": "recording-segment",
+          "from": "recording",
+          "to": "stopped"
+        }
+      },
+      "event_id": "ak:event:AZS66frodEiHFYhlCm__pO46uaZj6C7UOIO1eK5G0EPV",
+      "producer_proof": {
+        "verification_method": "did:web:alice.example#ak:device:01964137-0000-7000-8000-000000000001",
+        "created_at": "2026-09-20T00:00:00.021Z",
+        "signature": "mFpHxXuOyuO_LtC0Ne2CwRlUyC5UT7Agfj4IxBvBezoS4l4ydOc9ekGqyuGszN1dwymZS5nzjxmEaXgXigOSDw"
+      }
+    },
+    "commit": {
+      "commit_id": "ak:stream_commit:AQG8bRxHsXX7pF2l4F8uUH0M6oCXqohA7PDwZUv3EINm",
+      "stream_ref": {
+        "kind": "realm",
+        "realm_id": "ak:realm:AXhKITzz2LgqYwjEx7_O3gNJ1DFsB6563X_fKZ-Lqk1X"
+      },
+      "stream_position": 21,
+      "previous_commit_id": "ak:stream_commit:Ab9AEKKvne00Am4RibXOeFV_HfRjmO2xxxFTGj2XyMze",
+      "event_id": "ak:event:AZS66frodEiHFYhlCm__pO46uaZj6C7UOIO1eK5G0EPV",
+      "governance_generation": "1",
+      "authority_ref": "ak:event:AUaXaB3ua8KXoh5BuHR1BG-1wwt3Gb8k9OM6EYovcdam",
+      "committed_at": "2026-09-20T00:00:00.021Z",
+      "signature": {
+        "verification_method": "did:webvh:z6mkfixturestationa:station-a.example#assertion-fixture",
+        "created_at": "2026-09-20T00:00:00.000Z",
+        "signature": "Ro7-6x6JFlKTSZ4cilSb9OtED3MtJUYdaHPiDw4ad2LphXOVJZVMLrpmamrMpl_xG6x994kQNmZy5mnxkXqACA"
+      }
+    }
+  }
+]

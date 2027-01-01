@@ -38,17 +38,35 @@ def public_address(raw):
     return address
 
 
-async def endpoint(raw):
+def signalling_origin(raw):
+    require(all(32 < ord(c) < 127 and c not in "\\%?#" for c in raw))
     url = urlsplit(raw)
+    require(url.hostname and url.username is None and url.password is None)
+    require(url.path in ("", "/") and url.port != 0)
+    host = url.hostname
+    port = f":{url.port}" if url.port is not None else ""
+    authority = f"[{host}]" if ":" in host else host
+    require(url.netloc.lower() == authority + port)
+    require(url.scheme == "wss" or (url.scheme == "ws" and host == "127.0.0.1"))
+    if url.scheme == "wss":
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            require(all(c.isalnum() or c in ".-" for c in host))
+        else:
+            public_address(host)
+    return url
+
+
+async def endpoint(raw):
+    url = signalling_origin(raw)
     if url.scheme == "ws":
-        require(url.hostname == "127.0.0.1")
         return raw
     answers = await asyncio.get_running_loop().getaddrinfo(
         url.hostname, url.port or 443, type=socket.SOCK_STREAM)
     require(answers)
     addresses = [public_address(record[4][0]) for record in answers]
-    # Native RTC resolves independently. Only the validated numeric peer
-    # can be dialled. DNS names use the authenticated TLS bridge below.
+    # The TLS bridge dials a numeric peer and authenticates the original host.
     address = addresses[0]
     host = f"[{address}]" if address.version == 6 else str(address)
     return url._replace(netloc=f"{host}:{url.port or 443}").geturl()
@@ -60,21 +78,42 @@ async def copy_socket(reader, writer):
         await writer.drain()
 
 
+def upgrade_fields(lines):
+    fields = {}
+    for index, line in enumerate(lines[1:], 1):
+        name, separator, value = line.partition(b":")
+        name = name.lower()
+        require(separator and name and name.strip() == name)
+        if name not in (b"host", b"authorization", b"connection", b"upgrade"):
+            continue
+        require(name not in fields)
+        fields[name] = (index, value.strip())
+    require(b"upgrade" in fields and fields[b"upgrade"][1].lower() == b"websocket")
+    require(b"connection" in fields)
+    options = [value.strip() for value in fields[b"connection"][1].lower().split(b",")]
+    require(b"upgrade" in options and b"close" not in options)
+    return fields
+
+
 async def relay_upgrade(local, peer, authority, ticket, token):
-    """One WebSocket upgrade only. Never relay redirects or non-upgrade HTTP."""
+    """Forward only the pinned SDK's WebSocket join, never redirects or validation HTTP."""
     reader, writer = local
     upstream, tls = peer
     request = await reader.readuntil(b"\r\n\r\n")
     lines = request[:-4].split(b"\r\n")
-    require(lines[0].startswith(b"GET /rtc") and lines[0].endswith(b" HTTP/1.1"))
-    require(ticket in request and b"upgrade: websocket" in request.lower())
-    hosts = [i for i, line in enumerate(lines) if line.lower().startswith(b"host:")]
-    require(len(hosts) == 1)
-    lines[hosts[0]] = b"Host: " + authority
-    tls.write(b"\r\n".join(lines).replace(ticket, token) + b"\r\n\r\n")
+    parts = lines[0].split(b" ")
+    require(len(parts) == 3 and parts[0] == b"GET" and parts[2] == b"HTTP/1.1")
+    require(parts[1].partition(b"?")[0] in (b"/rtc", b"/rtc/v1"))
+    fields = upgrade_fields(lines)
+    require(b"host" in fields and b"authorization" in fields and request.count(ticket) == 1)
+    require(fields[b"authorization"][1] == b"Bearer " + ticket)
+    lines[fields[b"host"][0]] = b"Host: " + authority
+    lines[fields[b"authorization"][0]] = b"Authorization: Bearer " + token
+    tls.write(b"\r\n".join(lines) + b"\r\n\r\n")
     await tls.drain()
     response = await upstream.readuntil(b"\r\n\r\n")
-    require(response.startswith(b"HTTP/1.1 101 ") and b"upgrade: websocket" in response.lower())
+    require(response.startswith(b"HTTP/1.1 101 "))
+    upgrade_fields(response[:-4].split(b"\r\n"))
     writer.write(response)
     await writer.drain()
     tasks = [asyncio.create_task(copy_socket(reader, tls)),
@@ -89,25 +128,19 @@ async def relay_upgrade(local, peer, authority, ticket, token):
 
 @asynccontextmanager
 async def signalling(raw, token):
-    target = await endpoint(raw)
-    origin = urlsplit(raw)
-    try:
-        ipaddress.ip_address(origin.hostname)
-    except ValueError:
-        pass
-    else:
-        yield target, token
+    origin = signalling_origin(raw)
+    if origin.scheme == "ws":
+        yield raw, token
         return
+    target = await endpoint(raw)
 
-    # LiveKit's native transport cannot override DNS separately from SNI.
-    # Keep the actual subscriber credential off the loopback HTTP request.
-    # A single-use random placeholder is exchanged only over verified TLS.
-    require(origin.scheme == "wss" and origin.hostname.isascii())
-    require(all(c.isalnum() or c in ".-" for c in origin.hostname))
+    # Treat literal IPs like DNS names: only a placeholder reaches the native
+    # transport, and TLS verifies the DNS or IP SAN before sending the token.
     require(all(c.isascii() and (c.isalnum() or c in "._-") for c in token))
     ticket = secrets.token_urlsafe(32)
     peer = urlsplit(target)
     context = ssl.create_default_context()
+    context.hostname_checks_common_name = False
     context.set_alpn_protocols(["http/1.1"])
     clients = set()
     claimed = False
@@ -149,11 +182,7 @@ def validate(lease, now):
     for field in ("cut", "start", "service", "room", "issuer", "participant",
                   "publisher", "track", "token", "url"):
         require(isinstance(lease[field], str) and 0 < len(lease[field]) <= 4096)
-    url = urlsplit(lease["url"])
-    require(url.hostname and url.username is None and url.password is None)
-    require(not (url.query or url.fragment) and url.path in ("", "/") and url.port != 0)
-    require(all(32 < ord(c) < 127 and c not in "\\%" for c in lease["url"]))
-    require(url.scheme == "wss" or (url.scheme == "ws" and url.hostname == "127.0.0.1" and url.netloc.split(":")[0] == "127.0.0.1"))
+    signalling_origin(lease["url"])
     # The private issuer supplies the token. The SFU verifies its signature.
     header, body, signature = lease["token"].split(".")
     decode = lambda s: json.loads(base64.urlsafe_b64decode(s + "=" * (-len(s) % 4)))
