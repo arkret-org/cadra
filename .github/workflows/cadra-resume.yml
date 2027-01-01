@@ -55,7 +55,7 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           repository: arkret-org/cotest
-          ref: 17307cc9ed75f529d764a6dd228ea7dbc5a7f8ab
+          ref: cedd3e1b3f987d4fd78ee71e2b7129bbfbfdece7
           path: cotest
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
