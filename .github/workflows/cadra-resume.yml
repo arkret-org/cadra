@@ -1,0 +1,87 @@
+name: Cadra Station resume
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/cadra-resume.yml'
+      - 'src/**'
+      - 'recorder/**'
+      - 'deploy/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cadra-resume-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sources:
+    runs-on: ubuntu-24.04
+    outputs:
+      refs: ${{ steps.pin.outputs.refs }}
+    steps:
+      - id: pin
+        name: Select the same public sibling commits for both hosts
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          refs = {"cadra": os.environ["GITHUB_SHA"]}
+          for repo in "arkret arkret-rust-sdk coauth coland garth floria bridges inkson chime flagon".split():
+              refs[repo] = subprocess.check_output(
+                  ["git", "ls-remote", "--exit-code", f"https://github.com/arkret-org/{repo}.git",
+                   "refs/heads/main"], text=True).split()[0]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("refs=" + json.dumps(refs), file=out)
+          print(refs)
+          PY
+  resume:
+    needs: sources
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '3'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          repository: arkret-org/cotest
+          ref: 17307cc9ed75f529d764a6dd228ea7dbc5a7f8ab
+          path: cotest
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Check out the pinned source set and validate hosted build paths
+        env:
+          CADRA_RUNNER: ${{ runner.environment }}
+          CADRA_SOURCES: ${{ needs.sources.outputs.refs }}
+        run: python -B cotest/scripts/ci-cadra-resume.py prepare
+      - name: Install Linux development and media tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libssl-dev pkg-config postgresql ffmpeg libsecret-1-dev
+          python -B cotest/scripts/prepare-native-media-runtime.py --runner-temp "$RUNNER_TEMP" --github-env "$GITHUB_ENV"
+      - name: Configure Windows development and media tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:ProgramFiles 'OpenSSL'
+          if (!(Test-Path -LiteralPath $root)) { $root = Join-Path $env:ProgramFiles 'OpenSSL-Win64' }
+          ./coland/scripts/configure-windows-openssl.ps1 -OpenSSLRoot $root
+          (Join-Path $root 'bin') >> $env:GITHUB_PATH
+          python -B cotest/scripts/prepare-native-media-runtime.py --runner-temp $env:RUNNER_TEMP --github-env $env:GITHUB_ENV --github-path $env:GITHUB_PATH
+      - name: Authorize and deny interrupted uploads against live Stations
+        env:
+          CADRA_RUNNER: ${{ runner.environment }}
+        run: python -B cotest/scripts/ci-cadra-resume.py run
