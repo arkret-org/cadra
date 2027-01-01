@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: cadra-resume-${{ github.ref }}
+  group: cadra-resume-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -55,7 +55,7 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           repository: arkret-org/cotest
-          ref: cedd3e1b3f987d4fd78ee71e2b7129bbfbfdece7
+          ref: 0f4a803cafcd95c9aedeaa7c92c8a96832aedd78
           path: cotest
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
