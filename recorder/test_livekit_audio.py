@@ -20,7 +20,8 @@ else:
 
 
 class ShutdownTests(unittest.IsolatedAsyncioTestCase):
-    async def run_worker(self, *, cleanup=1.5, failure=False, denied=None, burst=False, malformed=False, withdraw=False):
+    async def run_worker(self, *, cleanup=1.5, failure=False, denied=None, burst=False,
+                         malformed=False, loss=None):
         def encode(value):
             return base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b"=").decode()
 
@@ -40,20 +41,38 @@ class ShutdownTests(unittest.IsolatedAsyncioTestCase):
         room.on = lambda name: lambda fn: events.setdefault(name, fn)
         room.off = lambda name, fn: events.pop(name)
 
+        def emit(name, *args):
+            if name in events:
+                events[name](*args)
+
         async def connect(url, token, options):
             clock.now += 2
             events["track_subscribed"](ns(sid="sid"), ns(sid="sid", kind=1), ns(identity="sender"))
 
         async def disconnect():
+            self.assertFalse(events)
             clock.now += 1
 
         async def stream(track, **kwargs):
             self.assertEqual(kwargs["frame_size_ms"], 100)
             self.assertEqual(kwargs["capacity"], 0)
             for i in range(300):
-                if withdraw and i == 3:
-                    events["track_unsubscribed"](ns(sid="sid"), ns(sid="sid", kind=1), ns(identity="sender"))
-                    return
+                if i == 3:
+                    publisher = ns(identity="sender")
+                    other = ns(identity="other")
+                    selected = ns(sid="sid", kind=1)
+                    emit("track_unpublished", ns(sid="decoy", kind=1), publisher)
+                    emit("track_unpublished", selected, other)
+                    emit("participant_disconnected", other)
+                    if loss:
+                        args = {
+                            "track_unsubscribed": (ns(sid="sid"), selected, publisher),
+                            "track_unpublished": (selected, publisher),
+                            "participant_disconnected": (publisher,),
+                            "disconnected": (1,),
+                            "reconnecting": (),
+                        }
+                        emit(loss, *args[loss])
                 if not burst:
                     await asyncio.sleep(0)
                 clock.now += .1
@@ -85,8 +104,8 @@ class ShutdownTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 self.assertEqual(len(disposed), 1)
                 data = output.buffer.getvalue()
-                if failure or cleanup >= 12 or denied is not None or burst or malformed or withdraw:
-                    self.assertNotIn(b"PCM_BYTES=", data)
+                if failure or cleanup >= 12 or denied is not None or burst or malformed or loss:
+                    self.assertFalse(b"PCM_BYTES=" in data, "rejected take emitted audio")
         self.assertAlmostEqual(disposed[0], 133)
         return data
 
@@ -103,8 +122,14 @@ class ShutdownTests(unittest.IsolatedAsyncioTestCase):
             await self.run_worker(malformed=True)
 
     async def test_withdrawal_is_distinct_from_queue_overflow(self):
-        with self.assertRaises(livekit_audio.SelectedTrackLost):
-            await self.run_worker(withdraw=True)
+        for event in ("track_unsubscribed", "track_unpublished", "participant_disconnected"):
+            with self.subTest(event=event), self.assertRaises(livekit_audio.SelectedTrackLost):
+                await self.run_worker(loss=event)
+
+    async def test_disconnect_or_reconnect_releases_no_audio(self):
+        for event in ("disconnected", "reconnecting"):
+            with self.subTest(event=event), self.assertRaises(asyncio.CancelledError):
+                await self.run_worker(loss=event)
 
     async def test_native_failure_suppresses_audio(self):
         with self.assertRaises(RuntimeError):

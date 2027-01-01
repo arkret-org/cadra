@@ -266,15 +266,30 @@ async def capture(lease, reader, audio, target, ticket):
             return
         selected.set_result(track)
 
+    def withdraw():
+        nonlocal withdrawn
+        withdrawn = True
+        invalidate()
+
+    # LiveKit can remove a participant or publication before it delivers
+    # track_unsubscribed. In that order no unsubscribe callback is emitted.
+    @room.on("participant_disconnected")
+    def departed(participant):
+        if participant.identity == lease["publisher"]:
+            withdraw()
+
+    @room.on("track_unpublished")
+    def unpublished(publication, participant):
+        if matches(publication, participant):
+            withdraw()
+
     @room.on("track_unsubscribed")
     def lost(track, publication, participant):
-        nonlocal withdrawn
-        if matches(publication, participant):
-            withdrawn = True
-            invalidate()
+        unpublished(publication, participant)
 
+    @room.on("disconnected")
     @room.on("reconnecting")
-    def reconnecting():
+    def disconnected(reason=None):
         invalidate()
 
     try:
@@ -312,7 +327,10 @@ async def capture(lease, reader, audio, target, ticket):
             raise SelectedTrackLost("track withdrawn") from None
         raise
     finally:
-        room.off("reconnecting", reconnecting)
+        room.off("disconnected", disconnected)
+        room.off("reconnecting", disconnected)
+        room.off("participant_disconnected", departed)
+        room.off("track_unpublished", unpublished)
         room.off("track_unsubscribed", lost)
         room.off("track_subscribed", subscribed)
         room.off("track_published", published)

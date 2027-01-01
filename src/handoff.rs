@@ -555,7 +555,7 @@ mod tests {
         .unwrap();
         assert_eq!(handoff.sealed_dek.len(), 107);
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let mut dedup = CaptureHandoffDeduplicator::with_directory(dir.path()).unwrap();
         assert!(
             handoff

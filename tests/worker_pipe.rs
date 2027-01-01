@@ -51,7 +51,7 @@ fn worker(root: &std::path::Path) -> (Child, BufReader<ChildStdout>) {
 #[test]
 fn sealer_aborts_and_refuses_untyped_frames_without_an_intent() {
     for frame in ["abort", "[]", r#"{"unknown":"untrusted-detail"}"#] {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let (mut child, _out) = worker(root.path());
         writeln!(child.stdin.as_mut().unwrap(), "{frame}").unwrap();
         let result = child.wait_with_output().unwrap();
@@ -63,7 +63,7 @@ fn sealer_aborts_and_refuses_untyped_frames_without_an_intent() {
 
 #[test]
 fn open_silent_controller_expires() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let (mut child, _out) = worker(root.path());
     let _open = child.stdin.take().unwrap();
     let started = std::time::Instant::now();
@@ -93,7 +93,7 @@ fn supervisor_reaps_stalled_job_and_releases_lock() {
 
 #[test]
 fn offline_compaction_stops_at_limit_and_can_resume_without_credentials() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

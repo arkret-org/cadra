@@ -125,7 +125,7 @@ mod tests {
     use super::*;
     #[test]
     fn compact_preserves_conflicts_even_after_interruption() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let dir = temp.path();
         let slot = "e".repeat(64);
         let old = dir.join(format!("{slot}.dedup"));
@@ -147,7 +147,7 @@ mod tests {
 
     #[test]
     fn concurrent_conflicting_writers_cannot_both_win() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let slot = "4".repeat(64);
         let winners = std::thread::scope(|s| {
             let a = s.spawn(|| persist(dir.path(), &slot, &[1; 32]).is_ok());
