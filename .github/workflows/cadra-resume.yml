@@ -55,7 +55,7 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           repository: arkret-org/cotest
-          ref: 0f4a803cafcd95c9aedeaa7c92c8a96832aedd78
+          ref: 2f0c7ff02edad4f33a8e8afffccabb94e54143d6
           path: cotest
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -81,6 +81,12 @@ jobs:
           ./coland/scripts/configure-windows-openssl.ps1 -OpenSSLRoot $root
           (Join-Path $root 'bin') >> $env:GITHUB_PATH
           python -B cotest/scripts/prepare-native-media-runtime.py --runner-temp $env:RUNNER_TEMP --github-env $env:GITHUB_ENV --github-path $env:GITHUB_PATH
+      - name: Restrict Windows SFU ingress to the test machine
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-NetFirewallRule -DisplayName BlockExternalRTC -Direction Inbound -Program $env:COTEST_MEDIA_SERVER -Action Block -InterfaceType Wired,Wireless,RemoteAccess -ErrorAction Stop | Out-Null
+          "COTEST_MEDIA_PRIVATE_ICE=1" >> $env:GITHUB_ENV
       - name: Authorize and deny interrupted uploads against live Stations
         env:
           CADRA_RUNNER: ${{ runner.environment }}
